@@ -1,6 +1,7 @@
 import { tr } from '../i18n/UiLanguage';
 import { isNativeBrowsePath } from '../feed/NativeBrowseData';
 import { videoCard } from '../components/VideoCard';
+import { InfoTabBar, InfoTabBarController } from '../components/InfoTabBar';
 import { CommentCache } from '../player/CommentCache';
 import { webview } from '@kit.ArkWeb';
 import { image } from '@kit.ImageKit';
@@ -591,6 +592,7 @@ export struct WatchPage {
   @State infoTab: number = 0;
   @State infoTabsIndex: number = 0;
   private infoTabsController: TabsController = new TabsController();
+  private infoTabBarController: InfoTabBarController = new InfoTabBarController();
   @State replyParent: WebComment | undefined = undefined;
   @State @Watch('onRepliesListChanged') replies: WebComment[] = [];
   @State repliesHasMore: boolean = false;
@@ -1052,7 +1054,11 @@ export struct WatchPage {
     this.scheduleTitleTranslation();
     this.subscribed = this.subscribeDomStale ? this.subscribed : details.subscribed;
     this.disliked = details.disliked;
-    this.liveChat = details.liveChat;
+    if (this.liveChat !== details.liveChat) {
+      this.liveChat = details.liveChat;
+      this.infoTabsIndex = this.indexOfInfoTab(this.infoTab);
+      this.infoTabBarController.syncSettledIndex(this.infoTabsIndex);
+    }
     this.related = details.related;
     this.views = details.views || this.views;
     if (details.videoAspect > 0 && Number.isFinite(details.videoAspect)) {
@@ -1700,13 +1706,14 @@ export struct WatchPage {
     return this.liveChat || tab < 2 ? tab : tab - 1;
   }
 
-  /** 标签点击入口：Tabs 已挂载时走 changeIndex 动画切换（onChange 里同步状态）；否则直接切状态。 */
+  /** 标签点击入口：Tabs 已挂载时走 changeIndex 动画切换（onAnimationStart/onContentDidScroll 实时联动指示条，onChange 同步业务态）。 */
   private selectInfoTab(tab: number): void {
-    if (tab === this.infoTab) {
+    const targetIndex = this.indexOfInfoTab(tab);
+    if (tab === this.infoTab && targetIndex === this.infoTabBarController.currentVisualIndex()) {
       return;
     }
     try {
-      this.infoTabsController.changeIndex(this.indexOfInfoTab(tab));
+      this.infoTabsController.changeIndex(targetIndex);
       return;
     } catch (_) {
       // Tabs 未挂载（全屏/最小化）：直接切状态，infoTabsIndex 由 switchInfoTab 对齐，重新挂载时恢复。
@@ -1716,12 +1723,15 @@ export struct WatchPage {
 
   /** 详情区标签页切换：0 简介 / 1 评论 / 2 直播聊天 / 3 推荐；离开评论/直播页时停止其轮询。 */
   private switchInfoTab(tab: number): void {
+    const settledIndex = this.indexOfInfoTab(tab);
     if (tab === this.infoTab) {
+      this.infoTabBarController.syncSettledIndex(settledIndex);
       return;
     }
     const previous = this.infoTab;
     this.infoTab = tab;
-    this.infoTabsIndex = this.indexOfInfoTab(tab);
+    this.infoTabsIndex = settledIndex;
+    this.infoTabBarController.syncSettledIndex(settledIndex);
     if (previous === 1 && tab !== 1) {
       this.closeComments();
     }
@@ -4405,7 +4415,7 @@ export struct WatchPage {
       return true;
     }
     if (this.infoTab !== 0) {
-      this.switchInfoTab(0);
+      this.selectInfoTab(0);
       return true;
     }
     this.onClose();
@@ -6013,40 +6023,6 @@ export struct WatchPage {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
-  /** 详情区单个标签：文字 + 选中指示条（指示条固定尺寸，仅用 opacity/scale 渲染属性动画，零布局开销）。 */
-  @Builder
-  infoTabItem(label: string, tab: number, spoken: string) {
-    Column({ space: 5 }) {
-      Text(label).fontSize(15)
-        .fontWeight(this.infoTab === tab ? FontWeight.Bold : FontWeight.Medium)
-        .fontColor(this.infoTab === tab ? INK : SECONDARY)
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      Column()
-        .width(20)
-        .height(3)
-        .borderRadius(1.5)
-        .backgroundColor(this.accent)
-        .opacity(this.infoTab === tab ? 1 : 0)
-        .scale({ x: this.infoTab === tab ? 1 : 0.3 })
-        .animation({ duration: 200, curve: Curve.EaseOut })
-    }.layoutWeight(1).height(46).justifyContent(FlexAlign.Center)
-      .accessibilityText(spoken + (this.infoTab === tab ? tr('，已选中', this.uiLocale) : ''))
-      .onClick(() => this.selectInfoTab(tab))
-  }
-
-  /** B 站风格标签栏：简介 / 评论 N / 直播聊天(直播时) / 推荐。 */
-  @Builder
-  infoTabBar() {
-    Row() {
-      this.infoTabItem(tr('简介', this.uiLocale), 0, tr('简介', this.uiLocale))
-      this.infoTabItem(tr('评论', this.uiLocale) + this.commentCountSuffix(), 1, tr('评论', this.uiLocale))
-      if (this.liveChat) {
-        this.infoTabItem(tr('直播聊天', this.uiLocale), 2, tr('直播聊天', this.uiLocale))
-      }
-      this.infoTabItem(tr('推荐', this.uiLocale), 3, tr('推荐', this.uiLocale))
-    }.width('100%').height(46)
-  }
-
   private openChannel(): void {
     if (this.channelPath) {
       const path = this.channelPath.endsWith('/featured') ? this.channelPath.slice(0, -9) : this.channelPath;
@@ -6288,7 +6264,14 @@ export struct WatchPage {
   @Builder
   videoInfo() {
     Column() {
-      this.infoTabBar()
+      InfoTabBar({
+        uiLocale: this.uiLocale,
+        commentSuffix: this.commentCountSuffix(),
+        liveChat: this.liveChat,
+        accent: this.accent,
+        controller: this.infoTabBarController,
+        onSelect: (tab: number) => this.selectInfoTab(tab)
+      })
       Tabs({ index: this.infoTabsIndex, controller: this.infoTabsController }) {
         TabContent() {
           Column() {
@@ -6313,6 +6296,19 @@ export struct WatchPage {
           }.width('100%').height('100%')
         }
       }.width('100%').layoutWeight(1).barHeight(0).scrollable(true)
+        .animationDuration(260)
+        .onGestureSwipe((index: number, event: TabsAnimationEvent) => {
+          this.infoTabBarController.onGestureSwipe(index, event.currentOffset);
+        })
+        .onAnimationStart((index: number, targetIndex: number) => {
+          this.infoTabBarController.onAnimationStart(index, targetIndex);
+        })
+        .onContentDidScroll((selectedIndex: number, index: number, position: number, mainAxisLength: number) => {
+          this.infoTabBarController.onContentDidScroll(selectedIndex, index, position, mainAxisLength);
+        })
+        .onAnimationEnd((index: number) => {
+          this.infoTabBarController.onAnimationEnd(index);
+        })
         .onChange((index: number) => { this.switchInfoTab(this.infoTabOfIndex(index)); })
     }.width('100%').layoutWeight(1)
   }

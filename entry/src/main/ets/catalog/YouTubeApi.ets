@@ -151,8 +151,8 @@ export class YouTubeApi {
       const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 5000,
-        readTimeout: 8000
+        connectTimeout: 8000,
+        readTimeout: 15000
       };
       ProxyHttp.applyProxyToOptions(options, base + path);
       if (!this.fixture) {

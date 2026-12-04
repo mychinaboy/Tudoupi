@@ -34,6 +34,7 @@ import { SubtitleLlmConfig } from '../player/SubtitleLlmConfig';
 import { testLlmConnection } from '../player/SubtitleTranslator';
 import { PotTokenProvider } from '../player/PotTokenProvider';
 import { PotTokenWebRuntime } from '../components/PotTokenWebRuntime';
+import { isImmersiveMaterialSupported } from '../utils/ImmersiveCompat';
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
@@ -291,6 +292,8 @@ struct Index {
     interactive: true,
     lightEffect: { color: Color.White }
   });
+  // 设备不支持沉浸光感时，systemMaterial 玻璃控件需回退到显式背景色，否则表面为全透明。
+  private readonly glassSupported: boolean = isImmersiveMaterialSupported();
   private retryMaterial: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.THIN, materialColor: Color.Transparent, applyShadow: false,
     interactive: true, lightEffect: { color: Color.White }
@@ -2915,7 +2918,8 @@ struct Index {
   homeRetryGlassButton() {
     Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
       .width('100%').height(40).fontColor(this.accent)
-      .backgroundColor(Color.Transparent).border({ width: 1, color: $r('app.color.glass_outline') })
+      .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.page_raised'))
+      .border({ width: 1, color: $r('app.color.glass_outline') })
       .systemMaterial(this.retryMaterial).onClick(() => this.refreshNativeHome())
   }
 

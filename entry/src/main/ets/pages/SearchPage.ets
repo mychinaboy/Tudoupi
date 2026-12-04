@@ -97,7 +97,7 @@ export struct SearchPage {
       const url = youtubeLocalizedUrl('https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=' +
         encodeURIComponent(query));
       const options: http.HttpRequestOptions = {
-        expectDataType: http.HttpDataType.STRING, connectTimeout: 3500, readTimeout: 4500
+        expectDataType: http.HttpDataType.STRING, connectTimeout: 6000, readTimeout: 8000
       };
       ProxyHttp.applyProxyToOptions(options, url);
       const response = await request.request(url, options);

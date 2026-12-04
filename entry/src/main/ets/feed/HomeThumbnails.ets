@@ -44,7 +44,7 @@ export class HomeThumbnails {
   }
 
   private pump(): void {
-    while (this.active < 3 && this.queue.length > 0) {
+    while (this.active < 6 && this.queue.length > 0) {
       const card = this.queue.shift();
       if (card) {
         this.active++;
@@ -68,8 +68,8 @@ export class HomeThumbnails {
       const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 3500,
-        readTimeout: 4500,
+        connectTimeout: 6000,
+        readTimeout: 10000,
         maxLimit: MAX_THUMBNAIL_BYTES,
         usingCache: true
       };

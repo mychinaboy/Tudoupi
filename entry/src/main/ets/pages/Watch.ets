@@ -17,6 +17,7 @@ import { FRAGMENT_FIXTURE, FRAGMENT_SOURCE, FRAGMENT_VIDEO_ID, NativeControlPlay
   probeNativeTakeover } from '../player/NativeTakeoverProbe';
 import { ProxyHttp } from '../network/ProxyHttp';
 import { util } from '@kit.ArkTS';
+import { KeyCode } from '@kit.InputKit';
 import { VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { WatchHistory } from '../player/WatchHistory';
@@ -42,6 +43,7 @@ import { googleLanguageOf, translateCommentBatch } from '../player/CommentTransl
 import { decodeLiveChatResult, decodeLiveChatToken, decodeLiveViewerCount, fetchLiveChat, LiveChatMessage,
   LiveChatPage, readLiveChatContinuation, readLiveViewerCount, sendLiveChatMessage } from '../player/LiveChat';
 import { PIP_FRAME_SCRIPT, PIP_ORIGINS } from '../player/PictureInPicture';
+import { isImmersiveMaterialSupported } from '../utils/ImmersiveCompat';
 import { decodePlayer, playerPage, PlayerState, READ_PLAYER, StreamVideoFormat } from '../player/OfficialPlayer';
 import { runDirectLinkProbeOnce, ProbeWebViewBridge, PLAYER_CAPTURE_HOOK_SCRIPT, SabrStreamSession,
   SabrVideoSpec, UmpPageReqDiag, sabrDecodeSeed } from '../player/DirectLinkProbe';
@@ -56,6 +58,8 @@ const PALE = $r('app.color.page_raised');
 const COMMENT_PAGE_SIZE = 20;
 const COMMENT_LINE = $r('app.color.page_rule');
 const DETAIL_GLASS_BORDER = $r('app.color.glass_outline');
+// 老设备不支持沉浸光感材质（材质表面渲染为透明）时，播放器控件回退的半透明遮罩底色。
+const PLAYER_LEGACY_SCRIM = '#66000000';
 const VIDEO_CONTROLS_TIMEOUT = 3500;
 const CAPTION_SIZES: number[] = [-1, 0, 1, 2, 3];
 const STATS_PANEL_WIDTH = 208;
@@ -650,6 +654,8 @@ export struct WatchPage {
     style: uiMaterial.ImmersiveStyle.ULTRA_THIN, materialColor: Color.Transparent,
     interactive: true, lightEffect: { color: Color.White }
   });
+  // 设备不支持沉浸光感时，所有 systemMaterial 玻璃控件需回退到显式背景色，否则表面为全透明。
+  private readonly glassSupported: boolean = isImmersiveMaterialSupported();
   private detailGlass: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.ULTRA_THIN, materialColor: Color.Transparent,
     colorInvert: true, applyShadow: false, interactive: true, lightEffect: { color: Color.White }
@@ -964,7 +970,7 @@ export struct WatchPage {
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
-        expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 3500, readTimeout: 3500
+        expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 6000
       };
       ProxyHttp.applyProxyToOptions(options, url);
       const response = await request.request(url, options);
@@ -3148,8 +3154,11 @@ export struct WatchPage {
     // 种子解码自带校验，shorts 无贴片，误启动风险由 startSabrSession 的失败回落兜底。
     const shortsLoose = this.initialVideo.shorts && !(sample?.adInfo) &&
       (sample === undefined || !sample.ready);
+    // shorts 预热页（standby）也开 SABR：shorts 被 302 后 JS 探针路径不可用，
+    // 预热页若再被 gate 掉将完全取不到流（下一个视频零预缓存）；mpv 由
+    // startAudioHandoff 以暂停态拉起缓冲，晋升时即时起播。
     if (this.sabrSession || this.sabrStarting || this.sabrFailed || this.relay || this.usingFragments ||
-      this.inBackground || this.standby || this.officialControls || this.params?.localPath ||
+      this.inBackground || (this.standby && !this.initialVideo.shorts) || this.officialControls || this.params?.localPath ||
       !this.nativeSurfaceId || AppStorage.get<string>('mseSource') !== 'rolling' ||
       (!shortsLoose && (!sample || sample.state !== 1 || sample.seconds < 0.3 || !!sample.adInfo))) {
       return;
@@ -3538,6 +3547,14 @@ export struct WatchPage {
         }
         if (sample?.duration) {
           this.duration = sample.duration;
+        } else {
+          // Shorts 原生播放：/watch 被 302 到 /shorts/<id>，无 videoLinkPlayer，
+          // sample 恒为 undefined，时长改由 mpv demuxer 提供（否则进度条钉死
+          // 100%、拖动/点击进度禁用、历史与进度记录全部失效）。
+          const nativeDuration = this.nativeMpv()?.duration() ?? 0;
+          if (nativeDuration > 0) {
+            this.duration = nativeDuration;
+          }
         }
         const native = this.nativeControl;
         if (native?.isActive()) {
@@ -4116,6 +4133,65 @@ export struct WatchPage {
       !this.usingDirectPlayer && !this.params?.localPath && !this.initialVideo.shorts;
   }
 
+  /**
+   * PC/2in1 键盘与智慧屏遥控器按键适配：
+   * 空格/回车/遥控确认=播放暂停，左右方向键=±10s，F=全屏，Esc=关菜单/退出全屏。
+   * 返回 true 消费按键，避免继续冒泡触发其他行为。
+   */
+  private onPlayerKey(event: KeyEvent): boolean {
+    if (event.type !== KeyType.Down) {
+      return false;
+    }
+    if (this.menu && event.keyCode !== KeyCode.KEYCODE_ESCAPE) {
+      return false;
+    }
+    switch (event.keyCode) {
+      case KeyCode.KEYCODE_SPACE:
+      case KeyCode.KEYCODE_ENTER:
+      case KeyCode.KEYCODE_DPAD_CENTER:
+        if (this.minimized) {
+          this.minimized = false;
+          this.showVideoControls();
+        } else {
+          this.togglePlayback();
+          this.showVideoControls();
+        }
+        return true;
+      case KeyCode.KEYCODE_DPAD_LEFT:
+        if (!this.minimized && this.duration > 0) {
+          this.seekPlayback(this.playbackTime - 10);
+          this.showVideoControls();
+          return true;
+        }
+        return false;
+      case KeyCode.KEYCODE_DPAD_RIGHT:
+        if (!this.minimized && this.duration > 0) {
+          this.seekPlayback(this.playbackTime + 10);
+          this.showVideoControls();
+          return true;
+        }
+        return false;
+      case KeyCode.KEYCODE_F:
+        if (!this.initialVideo.shorts && !this.minimized) {
+          this.nativeFullscreen = !this.fullscreen;
+          this.setFullscreen(this.nativeFullscreen);
+          return true;
+        }
+        return false;
+      case KeyCode.KEYCODE_ESCAPE:
+        if (this.menu) {
+          this.menu = '';
+          return true;
+        }
+        if (this.fullscreen || this.minimized) {
+          return this.handleBack();
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
+
   private togglePlayback(): void {
     this.webRecoveryUntil = 0;
     clearTimeout(this.playerTapTimer);
@@ -4124,8 +4200,10 @@ export struct WatchPage {
       return;
     }
     if (this.nativeControl?.isActive()) {
-      this.requestedAutoplay = !this.nativeControl.shouldPlay();
-      this.nativeControl.setPlayingFromSession(!this.nativeControl.shouldPlay());
+      const resume = !this.nativeControl.shouldPlay();
+      hilog.info(0x0, TAG, 'Toggle native playback: %{public}s', resume ? 'play' : 'pause');
+      this.requestedAutoplay = resume;
+      this.nativeControl.setPlayingFromSession(resume);
       return;
     }
     if (this.usesNativePlayback()) {
@@ -4458,13 +4536,13 @@ export struct WatchPage {
     Row({ space: 8 }) {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([SURFACE])
-      }.width(36).height(36).backgroundColor(Color.Transparent).systemMaterial(this.transportGlass)
+      }.width(36).height(36).backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.transportGlass)
         .accessibilityText(this.fullscreen ? tr('退出全屏', this.uiLocale) : tr('返回', this.uiLocale)).onClick(() => this.handleBack())
       Blank()
       if (this.officialControls && !this.usingDirectPlayer) {
         Button(tr('返回应用控件', this.uiLocale), { type: ButtonType.Capsule })
           .height(34).fontSize(12).fontColor(SURFACE)
-          .backgroundColor(Color.Transparent).systemMaterial(this.transportGlass)
+          .backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.transportGlass)
           .onClick(() => this.switchPlayerControls(false))
       } else if (!this.usingDirectPlayer && this.videoControlsVisible) {
         this.playerButtonGroup()
@@ -4481,7 +4559,7 @@ export struct WatchPage {
         } else {
           SymbolGlyph($r('sys.symbol.play_fill')).fontSize(32).fontColor([SURFACE])
         }
-      }.width(68).height(68).backgroundColor(Color.Transparent).systemMaterial(this.playGlass)
+      }.width(68).height(68).backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.playGlass)
         .accessibilityText(this.isPlaying ? tr('暂停播放', this.uiLocale) : tr('继续播放', this.uiLocale)).onClick(() => this.togglePlayback())
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }
@@ -4785,6 +4863,10 @@ export struct WatchPage {
         maxHeight: this.fullscreen || this.minimized || this.initialVideo.shorts || !this.availableHeight ? undefined :
           Math.max(200, this.availableHeight * 0.58)
       }).backgroundColor(BACKGROUND)
+      // PC/2in1 与智慧屏：播放器区域默认获得焦点并响应键盘/遥控器按键。
+      .focusable(true)
+      .defaultFocus(true)
+      .onKeyEvent((event: KeyEvent) => this.onPlayerKey(event))
       .onAreaChange((_oldArea: Area, area: Area) => {
         this.playerAreaWidth = Number(area.width);
         this.playerAreaHeight = Number(area.height);
@@ -4843,7 +4925,8 @@ export struct WatchPage {
             this.menu = '';
           })
       }, (rate: number) => rate.toString())
-    }.width(155).padding(12)
+    }.width(155).padding(12).borderRadius(24)
+    .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.popup_material'))
   }
 
   /** 自动准备字幕：有本应用语言的源字幕轨则用源轨，否则 tlang 自动翻译。 */
@@ -5550,7 +5633,8 @@ export struct WatchPage {
           }, (size: number) => size.toString())
         }.width('100%')
       }
-    }.width(252).padding(14)
+    }.width(252).padding(14).borderRadius(24)
+    .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.popup_material'))
   }
 
   private activeQualityPreference(): string {
@@ -5697,7 +5781,8 @@ export struct WatchPage {
       if (this.supportedQualities.length === 0) {
         Text(tr('等待片源提供可选清晰度', this.uiLocale)).fontSize(12).fontColor(SECONDARY)
       }
-    }.width(210).padding(12)
+    }.width(210).padding(12).borderRadius(24)
+    .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.popup_material'))
   }
 
   @Builder
@@ -5758,7 +5843,7 @@ export struct WatchPage {
         this.nativeFullscreen = !this.fullscreen;
         this.setFullscreen(this.nativeFullscreen);
       })
-    }.height(42).borderRadius(21).backgroundColor(Color.Transparent).systemMaterial(this.transportGlass)
+    }.height(42).borderRadius(21).backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.transportGlass)
   }
 
   @Builder
@@ -5856,6 +5941,9 @@ export struct WatchPage {
           }
           const value = Math.max(0, Math.min(this.duration,
             event.x / this.progressTrackWidth * this.duration));
+          hilog.info(0x0, TAG, 'Progress tap x=%{public}d track=%{public}d duration=%{public}d -> %{public}d ms',
+            Math.round(event.x), Math.round(this.progressTrackWidth),
+            Math.round(this.duration * 1000), Math.round(value * 1000));
           this.seekPreview = value;
           this.seekPlayback(value);
         })
@@ -6375,7 +6463,8 @@ export struct WatchPage {
         SymbolGlyph($r('sys.symbol.message')).fontSize(14).fontColor([INK])
       }.width(32).height(30).backgroundColor(Color.Transparent).accessibilityText(tr('回复这条评论', this.uiLocale))
         .onClick(() => this.beginReply(comment))
-    }.height(32).padding({ left: 2, right: 2 }).borderRadius(16).backgroundColor(Color.Transparent)
+    }.height(32).padding({ left: 2, right: 2 }).borderRadius(16)
+      .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.comment_material'))
       .systemMaterial(this.commentGlass)
   }
 

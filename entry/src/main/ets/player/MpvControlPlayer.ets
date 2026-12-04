@@ -465,6 +465,10 @@ export class MpvControlPlayer {
     return this.clock;
   }
 
+  duration(): number {
+    return this.active ? this.controller.getDuration() / 1000 : 0;
+  }
+
   setPresentation(title: string, artist: string, artwork?: image.PixelMap | string): void {
     this.title = title || this.title;
     this.background?.setPresentation(this.title, artist, artwork);

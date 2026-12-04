@@ -168,7 +168,7 @@ export class StoryboardThumbnails {
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
-        expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 3500, readTimeout: 5000
+        expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 10000
       };
       ProxyHttp.applyProxyToOptions(options, url);
       const response = await request.request(url, options);

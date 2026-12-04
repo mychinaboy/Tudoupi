@@ -127,6 +127,8 @@ struct StreamCallbackState {
     int64_t lastProgressSteadyUs = 0;
     HttpChunkSink sink;
     std::string proxyUrl;
+    std::vector<uint8_t> postBody;
+    Rcp_RequestContent postContent{};
     Rcp_Configuration reqCfg{};
     Rcp_Headers* reqHeaders = nullptr;
     Rcp_Request* request = nullptr;
@@ -600,6 +602,207 @@ HttpFetchResult NativeHttpTransport::FetchRangeStream(
         } else {
             res.status = HttpFetchStatus::NET_ERROR;
         }
+    } else if (res.httpCode >= 200 && res.httpCode < 300) {
+        res.status = HttpFetchStatus::OK;
+    } else {
+        res.status = HttpFetchStatus::NET_ERROR;
+    }
+
+    return res;
+}
+
+HttpFetchResult NativeHttpTransport::PostBinaryStream(
+    const std::string& url,
+    const std::vector<uint8_t>& body,
+    const std::map<std::string, std::string>& headers,
+    const std::string& userAgent,
+    int32_t connectTimeoutMs,
+    int32_t readTimeoutMs,
+    uint64_t expectedEpoch,
+    const std::atomic<bool>& localAbort,
+    const HttpChunkSink& sink)
+{
+    HttpFetchResult res{};
+    if (localAbort.load() || epoch_.load() != expectedEpoch) {
+        res.status = HttpFetchStatus::ABORTED;
+        return res;
+    }
+
+    auto sessionHolder = EnsureSession();
+    if (!sessionHolder || !sessionHolder->session) {
+        res.status = HttpFetchStatus::NET_ERROR;
+        res.errorDetail = "RCP session unavailable";
+        return res;
+    }
+    Rcp_Session* session = sessionHolder->session;
+
+    bool bypass = false;
+    std::string proxyUrl;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bypass = ShouldBypassLocked(url);
+        if (!bypass) {
+            proxyUrl = BuildProxyUrlLocked();
+        }
+    }
+
+    Rcp_Request* request = HMS_Rcp_CreateRequest(url.c_str());
+    if (!request) {
+        res.status = HttpFetchStatus::NET_ERROR;
+        res.errorDetail = "HMS_Rcp_CreateRequest failed";
+        return res;
+    }
+    request->method = RCP_METHOD_POST;
+
+    auto cbState = std::make_shared<StreamCallbackState>();
+    cbState->sessionHolder = sessionHolder;
+    cbState->trafficMeter = trafficMeter_;
+    cbState->sink = sink;
+    cbState->request = request;
+    cbState->proxyUrl = std::move(proxyUrl);
+    cbState->postBody = body;
+
+    if (!cbState->postBody.empty()) {
+        std::memset(&cbState->postContent, 0, sizeof(cbState->postContent));
+        cbState->postContent.type = RCP_CONTENT_TYPE_STRING;
+        cbState->postContent.data.contentStr.buffer =
+            reinterpret_cast<const char*>(cbState->postBody.data());
+        cbState->postContent.data.contentStr.length =
+            static_cast<uint32_t>(cbState->postBody.size());
+        request->content = &cbState->postContent;
+    }
+
+    Rcp_Headers* reqHeaders = HMS_Rcp_CreateHeaders();
+    if (reqHeaders) {
+        for (const auto& kv : headers) {
+            HMS_Rcp_SetHeaderValue(reqHeaders, kv.first.c_str(), kv.second.c_str());
+        }
+        if (!userAgent.empty() && headers.find("User-Agent") == headers.end()) {
+            HMS_Rcp_SetHeaderValue(reqHeaders, "User-Agent", userAgent.c_str());
+        }
+        request->headers = reqHeaders;
+        cbState->reqHeaders = reqHeaders;
+    }
+
+    const int32_t effConnectMs = std::max(1000, connectTimeoutMs);
+    const int32_t effReadMs = std::max(2000, readTimeoutMs);
+
+    std::memset(&cbState->reqCfg, 0, sizeof(cbState->reqCfg));
+    cbState->reqCfg.transferConfiguration.autoRedirect = true;
+    cbState->reqCfg.transferConfiguration.timeout.connectMs = static_cast<uint32_t>(effConnectMs);
+    cbState->reqCfg.transferConfiguration.timeout.transferMs = 600000;
+    cbState->reqCfg.transferConfiguration.assumesHTTP3Capable = false;
+    cbState->reqCfg.transferConfiguration.pathPreference = RCP_PATH_PREFERENCE_AUTO;
+    cbState->reqCfg.securityConfiguration.remoteValidationType = RCP_REMOTE_VALIDATION_SYSTEM;
+
+    if (bypass) {
+        cbState->reqCfg.proxyConfiguration.proxyType = RCP_PROXY_NO_PROXY;
+    } else if (!cbState->proxyUrl.empty()) {
+        cbState->reqCfg.proxyConfiguration.proxyType = RCP_PROXY_CUSTOM;
+        cbState->reqCfg.proxyConfiguration.customProxy.url = cbState->proxyUrl.c_str();
+        cbState->reqCfg.proxyConfiguration.customProxy.createTunnel = RCP_PROXY_TUNNEL_AUTO;
+        cbState->reqCfg.proxyConfiguration.customProxy.securityConfiguration.remoteValidationType =
+            RCP_REMOTE_VALIDATION_SYSTEM;
+    } else {
+        cbState->reqCfg.proxyConfiguration.proxyType = RCP_PROXY_SYSTEM;
+    }
+    request->configuration = &cbState->reqCfg;
+
+    const int64_t startSteadyUs = SteadyNowUs();
+    cbState->lastProgressSteadyUs = startSteadyUs;
+
+    auto* cbBox = new CallbackBox{cbState};
+
+    Rcp_OnStatusCodeReceiveCallback statusCb{OnStatusCodeCallback, cbBox};
+    HMS_Rcp_SetRequestOnStatusCodeReceiveCallback(request, statusCb);
+
+    Rcp_OnBinaryReceiveCallback binaryCb{OnBinaryRecvCallback, cbBox};
+    HMS_Rcp_SetRequestOnBinaryDataRecvCallback(request, binaryCb);
+
+    ActiveReq activeEntry{sessionHolder, request, cbState};
+    {
+        std::lock_guard<std::mutex> lock(activeMutex_);
+        activeRequests_.insert(&activeEntry);
+    }
+
+    const Rcp_ResponseCallbackObject respCb{OnResponseDoneCallback, cbBox};
+    const uint32_t fetchRet = HMS_Rcp_Fetch(session, request, &respCb);
+
+    bool canceledByTimeoutOrAbort = false;
+    HttpFetchStatus overrideStatus = HttpFetchStatus::OK;
+
+    if (fetchRet != 0) {
+        delete cbBox;
+        {
+            std::lock_guard<std::mutex> lock(cbState->mu);
+            cbState->rcpErr = fetchRet;
+            cbState->responseDone = true;
+        }
+    } else {
+        const int64_t readLimitUs = static_cast<int64_t>(effReadMs) * 1000LL;
+        // Guard against dead/stalled keep-alive TCP sockets over VPN on POST:
+        // fail fast (6s) if zero bytes and no HTTP status have arrived yet,
+        // while keeping the full readLimitUs once streaming is underway.
+        const int64_t firstByteLimitUs = std::min<int64_t>(readLimitUs, 6000000LL);
+        std::unique_lock<std::mutex> lock(cbState->mu);
+        while (!cbState->responseDone) {
+            cbState->cv.wait_for(lock, std::chrono::milliseconds(50));
+            if (cbState->responseDone) {
+                break;
+            }
+            const int64_t nowUs = SteadyNowUs();
+            if (localAbort.load() || epoch_.load() != expectedEpoch || cbState->sinkAborted) {
+                overrideStatus = HttpFetchStatus::ABORTED;
+                canceledByTimeoutOrAbort = true;
+                break;
+            }
+            const bool awaitingFirstByte = !cbState->statusReceived && cbState->bytesReceived == 0;
+            const int64_t activeLimitUs = awaitingFirstByte ? firstByteLimitUs : readLimitUs;
+            if ((nowUs - cbState->lastProgressSteadyUs) >= activeLimitUs) {
+                overrideStatus = awaitingFirstByte ? HttpFetchStatus::FIRST_BYTE_TIMEOUT
+                                                   : HttpFetchStatus::IDLE_TIMEOUT;
+                canceledByTimeoutOrAbort = true;
+                break;
+            }
+        }
+        if (canceledByTimeoutOrAbort && !cbState->responseDone) {
+            lock.unlock();
+            HMS_Rcp_CancelRequest(session, request);
+            lock.lock();
+            cbState->cv.wait_for(lock, std::chrono::milliseconds(300), [&cbState]() {
+                return cbState->responseDone;
+            });
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(activeMutex_);
+        activeRequests_.erase(&activeEntry);
+    }
+
+    const int64_t doneSteadyUs = SteadyNowUs();
+    res.elapsedUs = std::max<int64_t>(1, doneSteadyUs - startSteadyUs);
+    std::lock_guard<std::mutex> lock(cbState->mu);
+    if (cbState->firstByteSteadyUs > startSteadyUs) {
+        res.firstByteUs = cbState->firstByteSteadyUs - startSteadyUs;
+        res.transferUs = std::max<int64_t>(1, doneSteadyUs - cbState->firstByteSteadyUs);
+    } else {
+        res.firstByteUs = res.elapsedUs;
+        res.transferUs = res.elapsedUs;
+    }
+    res.httpCode = static_cast<int32_t>(cbState->httpCode);
+    res.rcpErrCode = cbState->rcpErr;
+    res.bytesReceived = cbState->bytesReceived;
+    res.totalContentLength = cbState->totalContentLength;
+
+    if (canceledByTimeoutOrAbort) {
+        res.status = overrideStatus;
+    } else if (localAbort.load() || epoch_.load() != expectedEpoch || cbState->sinkAborted) {
+        res.status = HttpFetchStatus::ABORTED;
+    } else if (res.httpCode >= 400) {
+        res.status = HttpFetchStatus::HTTP_ERROR;
+    } else if (res.rcpErrCode != 0) {
+        res.status = HttpFetchStatus::NET_ERROR;
     } else if (res.httpCode >= 200 && res.httpCode < 300) {
         res.status = HttpFetchStatus::OK;
     } else {

@@ -226,6 +226,32 @@ napi_value RegisterHlsStream(napi_env env, napi_callback_info /*info*/)
     return MakeString(env, "");
 }
 
+napi_value RegisterPushStream(napi_env env, napi_callback_info /*info*/)
+{
+    return MakeString(env, "");
+}
+
+napi_value PushStreamData(napi_env env, napi_callback_info /*info*/)
+{
+    napi_value result = nullptr;
+    napi_get_boolean(env, false, &result);
+    return result;
+}
+
+napi_value FlushPushStreamWebm(napi_env env, napi_callback_info /*info*/)
+{
+    napi_value result = nullptr;
+    napi_create_int32(env, 0, &result);
+    return result;
+}
+
+napi_value StartNativeUmpRound(napi_env env, napi_callback_info /*info*/)
+{
+    napi_value result = nullptr;
+    napi_create_int64(env, 0, &result);
+    return result;
+}
+
 napi_value GetStreamMetrics(napi_env env, napi_callback_info /*info*/)
 {
     napi_value obj = MakeEmptyObject(env);
@@ -280,6 +306,12 @@ napi_value Init(napi_env env, napi_value exports)
         {"probeVideoSuperResolution", nullptr, ProbeVideoSuperResolution, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerDirectStream", nullptr, RegisterDirectStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerHlsStream", nullptr, RegisterHlsStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"registerPushStream", nullptr, RegisterPushStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"pushStreamData", nullptr, PushStreamData, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"flushPushStreamWebm", nullptr, FlushPushStreamWebm, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"finishPushStream", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startNativeUmpRound", nullptr, StartNativeUmpRound, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cancelNativeUmpRound", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"unregisterStream", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"updateStreamProxy", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"abortAllStreams", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -1,0 +1,24 @@
+diff --git a/src/thread_task.c b/src/thread_task.c
+index 1ededde..3b3dcfa 100644
+--- a/src/thread_task.c
++++ b/src/thread_task.c
+@@ -31,6 +31,9 @@
+ 
+ #include "src/thread_task.h"
+ #include "src/fg_apply.h"
++#ifdef __OHOS__
++#include <qos/qos.h>
++#endif
+ 
+ // This function resets the cur pointer to the first frame theoretically
+ // executable after a task completed (ie. each time we update some progress or
+@@ -553,6 +556,9 @@ void *dav1d_worker_task(void *data) {
+     struct TaskThreadData *const ttd = tc->task_thread.ttd;
+ 
+     dav1d_set_thread_name("dav1d-worker");
++#ifdef __OHOS__
++    OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++#endif
+ 
+     pthread_mutex_lock(&ttd->lock);
+     for (;;) {

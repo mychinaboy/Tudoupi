@@ -1,4 +1,4 @@
-import nativeModule from 'libmpv_napi.so';
+import nativeModule, { NativeUmpEvent } from 'libmpv_napi.so';
 
 /**
  * Mux one video file + one audio file into a single output file (remux, no
@@ -135,6 +135,57 @@ export function updateStreamProxy(proxy: NativeStreamProxyConfig): void {
 /** Cancel all in-flight ypstream:// HTTP requests on network handover (retries cleanly on new epoch). */
 export function abortAllStreams(): void {
   nativeModule.abortAllStreams();
+}
+
+export interface NativeUmpRoundSpec {
+  tag: string;
+  url: string;
+  userAgent?: string;
+  videoItag: number;
+  audioItag: number;
+  isWebm: boolean;
+  webmPushUrl?: string;
+  connectTimeoutMs?: number;
+  readTimeoutMs?: number;
+}
+
+export type { NativeUmpEvent };
+
+/** Register a sequential C++ in-memory push stream fed directly to MPV via ypstream://. */
+export function registerPushStream(suffix: string = ''): string {
+  return nativeModule.registerPushStream(suffix);
+}
+
+/** Push raw bytes from an ArrayBuffer into a registered ypstream:// push stream. */
+export function pushStreamData(urlOrId: string, data: ArrayBuffer, byteOffset: number = 0,
+  byteLength?: number): boolean {
+  if (!urlOrId) return false;
+  return nativeModule.pushStreamData(urlOrId, data, byteOffset, byteLength ?? (data.byteLength - byteOffset));
+}
+
+/** Flush buffered WebM init + strictly seq-ordered fragments into MPV's ypstream:// queue. */
+export function flushPushStreamWebm(urlOrId: string, flushOutOfOrder: boolean = false): number {
+  if (!urlOrId) return 0;
+  return nativeModule.flushPushStreamWebm(urlOrId, flushOutOfOrder);
+}
+
+/** Signal clean EOF on a registered ypstream:// push stream. */
+export function finishPushStream(urlOrId: string): void {
+  if (!urlOrId) return;
+  nativeModule.finishPushStream(urlOrId);
+}
+
+/** Run a SABR UMP POST round on a C++ librcp_c worker thread with native UMP parsing. */
+export function startNativeUmpRound(spec: NativeUmpRoundSpec, body: ArrayBuffer,
+  onEvent: (ev: NativeUmpEvent) => void): number {
+  return nativeModule.startNativeUmpRound(JSON.stringify(spec), body, onEvent);
+}
+
+/** Cancel an in-flight native C++ SABR UMP POST round. */
+export function cancelNativeUmpRound(handle: number): void {
+  if (handle > 0) {
+    nativeModule.cancelNativeUmpRound(handle);
+  }
 }
 
 /** Aggregate live throughput and retry counters from the native ypstream:// layer. */

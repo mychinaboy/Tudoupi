@@ -129,7 +129,18 @@ are built in WSL and then vendored here:
   - `libmpv_napi/src/main/cpp/ffmpeg-sdk/lib/${OHOS_ARCH}/libav*.a` (+ headers in `include/`)
 - Run the WSL build, then copy the new outputs into this repo. Hvigor picks
   them up at the next build. Today only **arm64-v8a** is vendored.
+- **Syncable fork patches**: All custom patches on top of `mpv-ohos/libmpv-ohos-build`
+  (`ffmpeg`, `dav1d`, `libplacebo`, `mpv`) and step-by-step rebuild / PGO+ThinLTO
+  instructions live in `libmpv_napi/patches/` (see `libmpv_napi/patches/README.md`).
 - Key OHOS fork patches carried in the vendored `libmpv.so.2`:
+  - `libmpv/libplacebo`: omit `VK_IMAGE_USAGE_STORAGE_BIT` on OHOS swapchains
+    to keep Maleoon HEBC lossless compression active (SDR & 10-bit HDR).
+  - `libmpv/ffmpeg` & `libmpv/dav1d`: `OH_MD_KEY_FRAME_RATE` hint to OHCodec,
+    `dav1d` `max_frame_delay=5` on `>=1440p` AV1, and `OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE)`
+    on worker threads (`pthread_frame`, `slicethread`, `dav1d_worker_task`).
+  - `libmpv/mpv`: `SET_SOURCE_TYPE=OH_SURFACE_SOURCE_VIDEO` + `SCALE_TO_WINDOW_V2`,
+    `OH_QoS_SetThreadQoS` on `vo_thread`/`core_thread`/`ao_ohaudio`/`demux_thread`,
+    zero-GPU direct backend `vo_ohos_direct.c` for `<=1080p` SDR soft-decode.
   - `audio/out/ao_ohaudio.c`: `AUDIOSTREAM_INTERRUPT_MODE_SHARE` so background
     audio shares the app audio session without premature OS stop.
   - `player/command.c` + `video/out/vulkan/context.c`: runtime `wid` changes

@@ -1,0 +1,85 @@
+diff --git a/libavcodec/libdav1d.c b/libavcodec/libdav1d.c
+index a1158a2..0361c14 100644
+--- a/libavcodec/libdav1d.c
++++ b/libavcodec/libdav1d.c
+@@ -280,6 +280,15 @@ static av_cold int libdav1d_init(AVCodecContext *c)
+     if (res < 0)
+         return res;
+ 
++#if FF_DAV1D_VERSION_AT_LEAST(6,0)
++    if (!s.max_frame_delay && !(c->flags & AV_CODEC_FLAG_LOW_DELAY) &&
++        s.n_threads >= 6 && (c->width >= 2000 || c->height >= 1400)) {
++        // Increase frame-level parallelism on 1440p/4K AV1 (default lut caps
++        // 6-9 threads at 3 frames); 5 smooths complex inter-frame spikes.
++        s.max_frame_delay = FFMIN(s.n_threads, 5);
++    }
++#endif
++
+     res = dav1d_open(&dav1d->c, &s);
+     if (res < 0)
+         return AVERROR(ENOMEM);
+diff --git a/libavcodec/ohdec.c b/libavcodec/ohdec.c
+index f745b7d..7fbcd74 100644
+--- a/libavcodec/ohdec.c
++++ b/libavcodec/ohdec.c
+@@ -355,6 +355,12 @@ static int oh_decode_set_format(OHCodecDecContext *s, AVCodecContext *avctx)
+ 
+     OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, avctx->width);
+     OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, avctx->height);
++    if (avctx->framerate.num > 0 && avctx->framerate.den > 0) {
++        double fps = av_q2d(avctx->framerate);
++        if (fps > 1.0 && fps <= 240.0) {
++            OH_AVFormat_SetDoubleValue(format, OH_MD_KEY_FRAME_RATE, fps);
++        }
++    }
+     if (!s->output_to_window)
+         OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT,
+                                 AV_PIXEL_FORMAT_NV12);
+diff --git a/libavcodec/pthread_frame.c b/libavcodec/pthread_frame.c
+index 4ea5dd3..f0258b1 100644
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -23,6 +23,9 @@
+  */
+ 
+ #include <stdatomic.h>
++#ifdef __OHOS__
++#include <qos/qos.h>
++#endif
+ 
+ #include "avcodec.h"
+ #include "avcodec_internal.h"
+@@ -252,6 +255,9 @@ static attribute_align_arg void *frame_worker_thread(void *arg)
+     const FFCodec *codec = ffcodec(avctx->codec);
+ 
+     thread_set_name(p);
++#ifdef __OHOS__
++    OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++#endif
+ 
+     pthread_mutex_lock(&p->mutex);
+     while (1) {
+diff --git a/libavutil/slicethread.c b/libavutil/slicethread.c
+index 7650fc6..9c31d02 100644
+--- a/libavutil/slicethread.c
++++ b/libavutil/slicethread.c
+@@ -17,6 +17,9 @@
+  */
+ 
+ #include <stdatomic.h>
++#ifdef __OHOS__
++#include <qos/qos.h>
++#endif
+ #include "cpu.h"
+ #include "internal.h"
+ #include "slicethread.h"
+@@ -72,6 +75,9 @@ static void *attribute_align_arg thread_worker(void *v)
+ {
+     WorkerContext *w = v;
+     AVSliceThread *ctx = w->ctx;
++#ifdef __OHOS__
++    OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++#endif
+ 
+     pthread_mutex_lock(&w->mutex);
+     pthread_cond_signal(&w->cond);

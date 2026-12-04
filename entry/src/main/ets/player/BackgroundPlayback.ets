@@ -89,8 +89,10 @@ export class BackgroundPlayback {
     }
     this.positionMs = durationMs > 0 ? Math.min(positionMs, durationMs) : positionMs;
     this.speed = Number.isFinite(speed) && speed > 0 ? speed : 1;
+    // 稳定播放期每 5s 校准一次 AVSession 时间轴（系统按 speed+updateTime 自行外推），
+    // 暂停/seek/倍速/时长变更仍即时上报，避免 4K60 高负载时每秒刷 IPC 触发 timeout。
     if (!this.session || this.timelineQueued ||
-      (!changed && !jump && Date.now() - this.lastTimelineUpdate < 1000)) {
+      (!changed && !jump && Date.now() - this.lastTimelineUpdate < 5000)) {
       return;
     }
     this.timelineQueued = true;

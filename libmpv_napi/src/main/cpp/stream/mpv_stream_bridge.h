@@ -3,6 +3,8 @@
 #include "direct_range_stream.h"
 #include "load_control.h"
 #include "native_http_transport.h"
+#include "push_stream_source.h"
+#include "sabr_ump_runner.h"
 #include "stream_source.h"
 #include "stream_types.h"
 #include <atomic>
@@ -25,6 +27,15 @@ public:
 
     std::string RegisterDirectStreamJson(const std::string& specJson);
     std::string RegisterHlsStreamJson(const std::string& specJson);
+    std::string RegisterPushStream(const std::string& suffix);
+    bool PushStreamData(const std::string& urlOrId, const uint8_t* data, size_t len);
+    int32_t FlushPushStreamWebm(const std::string& urlOrId, bool flushOutOfOrder);
+    void FinishPushStream(const std::string& urlOrId);
+    uint64_t StartNativeUmpRoundJson(
+        const std::string& specJson,
+        std::vector<uint8_t> postBody,
+        SabrUmpEventCallback onEvent);
+    void CancelNativeUmpRound(uint64_t handle);
     void UnregisterStream(const std::string& urlOrId);
     void UpdateProxyJson(const std::string& proxyJson);
     void AbortAllInFlight();
@@ -42,11 +53,13 @@ private:
     std::shared_ptr<BandwidthEstimator> bwEst_;
     std::shared_ptr<LoadController> loadCtrl_;
     std::shared_ptr<SharedStreamCounters> counters_;
+    std::unique_ptr<SabrUmpRunner> sabrRunner_;
 
     mutable std::mutex mutex_;
     std::atomic<uint64_t> seq_{1};
     std::map<std::string, DirectStreamSpec> specs_;
     std::map<std::string, HlsStreamSpec> hlsSpecs_;
+    std::map<std::string, std::shared_ptr<PushStreamSource>> pushStreams_;
     std::map<std::string, std::vector<std::weak_ptr<IStreamSource>>> activeSources_;
 };
 

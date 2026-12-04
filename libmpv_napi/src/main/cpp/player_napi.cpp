@@ -13,6 +13,7 @@
 #include <native_window/external_window.h>
 
 #include "diag_log.h"
+#include "fast_perf_hint.h"
 #include "global_napi.h"
 #include "hwdec_probe.h"
 #include "vpe_super_resolution.h"
@@ -26,7 +27,10 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/cpu.h>
 }
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -230,6 +234,8 @@ struct PlayerContext {
     VpeChain vpe;
     /** Whether the user wants super-resolution on; per-source gating happens in entry. */
     atomic_bool superResolutionWanted {false};
+    /** High-spec stream hint (>=1440p or >=50fps), derived from pre-init skiploopfilter=nonkey. */
+    bool highSpecStream = false;
 };
 
 mutex gMutex;
@@ -604,7 +610,14 @@ void HandleObservedProperty(PlayerContext& ctx, mpv_event_property* property, ui
         } else if (name == "eof-reached") {
             ctx.eofReached.store(value);
         } else if (name == "pause") {
-            ctx.paused.store(value);
+            const bool prev = ctx.paused.exchange(value);
+            if (prev != value) {
+                if (value) {
+                    fast_perf::EndPlaybackHint();
+                } else {
+                    fast_perf::BeginPlaybackHint(ctx.highSpecStream);
+                }
+            }
         }
     } else if (property->format == MPV_FORMAT_NODE && name == "demuxer-cache-state") {
         const auto* cacheNode = static_cast<const mpv_node*>(property->data);
@@ -779,6 +792,9 @@ void StartEventLoop(PlayerContext& ctx)
                 PushStatusEvent(ctx, true);
             } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
                 SetMediaStatus(ctx, kStatusLoaded | kStatusPrepared | kStatusBuffered, "playback-restart");
+                if (!ctx.paused.load()) {
+                    fast_perf::BeginPlaybackHint(ctx.highSpecStream);
+                }
                 PushStatusEvent(ctx, true);
             } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE && event->data) {
                 auto* prop = static_cast<mpv_event_property*>(event->data);
@@ -857,6 +873,7 @@ void StartEventLoop(PlayerContext& ctx)
                     PushStatusEvent(ctx, false);
                 }
             } else if (event->event_id == MPV_EVENT_END_FILE && event->data) {
+                fast_perf::EndPlaybackHint();
                 auto* end = static_cast<mpv_event_end_file*>(event->data);
                 if (end->reason == MPV_END_FILE_REASON_EOF) {
                     SetMediaStatus(ctx, kStatusLoaded | kStatusBuffered | kStatusEnd, "end-file-eof");
@@ -871,6 +888,9 @@ void StartEventLoop(PlayerContext& ctx)
                     ctx.state.store(kStateStopped);
                 }
                 PushStatusEvent(ctx, true);
+            }
+            if (event->event_id == MPV_EVENT_SET_PROPERTY_REPLY && event->error < 0) {
+                LogMpvError("set_property_async reply", event->error);
             }
             if (event->event_id == MPV_EVENT_LOG_MESSAGE && event->data) {
                 auto* message = static_cast<mpv_event_log_message*>(event->data);
@@ -1060,6 +1080,30 @@ void ApplyWindowOption(PlayerContext& ctx)
         }
         wid = ctx.surfaceId;
     }
+    // Tag the XComponent output surface as VIDEO on the direct path so Render
+    // Service routes it directly to the HWC hardware video/HDR pipeline instead
+    // of GPU/SDR composition fallback. Skip while VPE owns the output surface.
+    if (!ctx.vpe.active && !ctx.surfaceId.empty() && ctx.surfaceId != "0") {
+        uint64_t sid = 0;
+        try {
+            sid = std::stoull(ctx.surfaceId);
+        } catch (...) {
+            sid = 0;
+        }
+        if (sid != 0) {
+            OHNativeWindow* win = nullptr;
+            if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(sid, &win) == 0 && win != nullptr) {
+                const int32_t ret = OH_NativeWindow_NativeWindowHandleOpt(
+                    win, SET_SOURCE_TYPE, OH_SURFACE_SOURCE_VIDEO);
+                const int32_t scaleRet = OH_NativeWindow_NativeWindowSetScalingModeV2(
+                    win, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
+                             "NativeWindow SET_SOURCE_TYPE=VIDEO ret=%{public}d scalingMode=TO_WINDOW ret=%{public}d sid=%{public}llu",
+                             ret, scaleRet, static_cast<unsigned long long>(sid));
+                OH_NativeWindow_DestroyNativeWindow(win);
+            }
+        }
+    }
     if (ctx.initialized) {
         SetMpvStringProperty(ctx, "wid", wid, "set surface id wid property");
     } else {
@@ -1205,12 +1249,28 @@ bool EnsureMpv(PlayerContext& ctx)
         SetOptionString(ctx.mpv, "linear-downscaling", "no");
         SetOptionString(ctx.mpv, "sigmoid-upscaling", "no");
         SetOptionString(ctx.mpv, "hdr-compute-peak", "no");
+        // Maleoon TBDR GPU optimization for 10-bit HDR: disable libplacebo's
+        // RGBA16F intermediate FBOs so YUV->BT.2020 PQ renders in a single pass
+        // straight into the 10-bit A2B10G10R10 Vulkan swapchain, and disable
+        // heavy per-pixel spline/perceptual tone+gamut shaders (let OHOS HWC
+        // handle display HDR tone-mapping via OH_SURFACE_SOURCE_VIDEO metadata).
+        SetOptionString(ctx.mpv, "gpu-dumb-mode", "yes");
+        SetOptionString(ctx.mpv, "tone-mapping", "clip");
+        SetOptionString(ctx.mpv, "gamut-mapping-mode", "clip");
+        // Vulkan WSI & queue tuning (Maleoon best practices): triple-buffered
+        // swapchain depth smooths decode/present jitter at 60fps; 2 queues let
+        // libplacebo overlap texture upload with rendering when supported (clamped
+        // safely to physical queueCount inside libplacebo).
+        SetOptionString(ctx.mpv, "swapchain-depth", "3");
+        SetOptionString(ctx.mpv, "vulkan-queue-count", "2");
         SetOptionString(ctx.mpv, "video-sync", "audio");
         SetOptionString(ctx.mpv, "framedrop", "vo");
-        // Soft VP9/AV1: skip loopfilter on non-keyframes, 6 parallel threads (prime+big
-        // cores on mobile big.LITTLE), fast decode + direct rendering to cut CPU overhead.
-        SetOptionString(ctx.mpv, "vd-lavc-skiploopfilter", "nonkey");
-        SetOptionString(ctx.mpv, "vd-lavc-threads", "6");
+        // Software-decode defaults; vd-lavc-threads is refined right before
+        // mpv_initialize() using both CPU core count and stream spec.
+        // Note: vo=gpu-next advertises VO_CAP_FILM_GRAIN so vd_lavc already exports AV1
+        // film-grain side-data instead of synthesizing it on CPU in libdav1d; avoid passing
+        // dav1d-only AVOption 'filmgrain' globally since VP9/H.264/HEVC reject it.
+        SetOptionString(ctx.mpv, "vd-lavc-skiploopfilter", "default");
         SetOptionString(ctx.mpv, "vd-lavc-fast", "yes");
         SetOptionString(ctx.mpv, "vd-lavc-dr", "yes");
         // Product path: vo=gpu-next + hwdec=ohcodec-copy.
@@ -1226,6 +1286,7 @@ bool EnsureMpv(PlayerContext& ctx)
         SetOptionString(ctx.mpv, "osc", "no");
         SetOptionString(ctx.mpv, "input-default-bindings", "no");
         SetOptionString(ctx.mpv, "input-vo-keyboard", "no");
+        SetOptionString(ctx.mpv, "demuxer-max-bytes", "167772160");
         SetOptionString(ctx.mpv, "demuxer-max-back-bytes", "8388608");
         SetOptionString(ctx.mpv, "network-timeout", "15");
         // Allow our controlled internal edl:// + ypstream:// custom protocol playback.
@@ -1298,10 +1359,65 @@ bool EnsureMpv(PlayerContext& ctx)
             const scoped_lock lock(ctx.pendingPropsMutex);
             preInitProps.swap(ctx.pendingProperties);
         }
+        bool highSpecStream = false;
+        bool explicitThreads = false;
+        for (const auto& kv : preInitProps) {
+            if (kv.first == "vd-lavc-skiploopfilter" && kv.second == "nonkey") {
+                highSpecStream = true;
+            } else if (kv.first == "vd-lavc-threads") {
+                explicitThreads = true;
+            }
+        }
+        ctx.highSpecStream = highSpecStream;
+        if (!explicitThreads) {
+            // Dual-dimension software-decode thread allocation:
+            // - High-spec (>=1440p or >=50fps): fill prime+big cores (8 on 12-core, 6 on 8-core, 4 on <=6-core)
+            // - Normal (<=1080p @ <=30fps): 4 threads on 8+-core (3 on <=6-core) to cut power/heat and lock contention.
+            const long onlineCores = sysconf(_SC_NPROCESSORS_ONLN);
+            const char* lavcThreads = highSpecStream
+                ? (onlineCores >= 10 ? "8" : (onlineCores >= 8 ? "6" : "4"))
+                : (onlineCores >= 8 ? "4" : "3");
+            SetOptionString(ctx.mpv, "vd-lavc-threads", lavcThreads);
+            const int cpuFlags = av_get_cpu_flags();
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
+                         "CPU cores=%{public}ld highSpec=%{public}d lavc-threads=%{public}s av_cpu_flags=0x%{public}x (neon=%{public}d dotprod=%{public}d i8mm=%{public}d)",
+                         onlineCores, highSpecStream ? 1 : 0, lavcThreads, cpuFlags,
+                         (cpuFlags & AV_CPU_FLAG_NEON) != 0 ? 1 : 0,
+                         (cpuFlags & AV_CPU_FLAG_DOTPROD) != 0 ? 1 : 0,
+                         (cpuFlags & AV_CPU_FLAG_I8MM) != 0 ? 1 : 0);
+            mpv_diag::Log("cpu cores=%ld highSpec=%d lavc-threads=%s cpu_flags=0x%x neon=%d dotprod=%d i8mm=%d",
+                          onlineCores, highSpecStream ? 1 : 0, lavcThreads, cpuFlags,
+                          (cpuFlags & AV_CPU_FLAG_NEON) != 0 ? 1 : 0,
+                          (cpuFlags & AV_CPU_FLAG_DOTPROD) != 0 ? 1 : 0,
+                          (cpuFlags & AV_CPU_FLAG_I8MM) != 0 ? 1 : 0);
+        }
         vector<pair<string, string>> postInitProps;
         for (const auto& kv : preInitProps) {
+            if (kv.first == "audio-file" || kv.first == "audio-files" || kv.first == "audio-files-append") {
+                // audio-file is OPT_CLI_ALIAS (unsupported by libmpv C API), and
+                // string-form audio-files splits URLs on ':'. Pass a 1-element
+                // MPV_FORMAT_NODE_ARRAY to audio-files so URLs with ':' load intact.
+                mpv_node elem {};
+                elem.format = MPV_FORMAT_STRING;
+                elem.u.string = const_cast<char*>(kv.second.c_str());
+                mpv_node_list list {};
+                list.num = 1;
+                list.values = &elem;
+                mpv_node arr {};
+                arr.format = MPV_FORMAT_NODE_ARRAY;
+                arr.u.list = &list;
+                const int optRet = Mpv().set_option(ctx.mpv, "audio-files", MPV_FORMAT_NODE, &arr);
+                if (optRet < 0) {
+                    LogMpvError("set_option audio-files(array)", optRet);
+                } else {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
+                                 "audio-files attached: %{public}s", kv.second.c_str());
+                }
+                continue;
+            }
             const int optRet = Mpv().set_option_string(ctx.mpv, kv.first.c_str(), kv.second.c_str());
             if (optRet < 0) {
+                LogMpvError(kv.first.c_str(), optRet);
                 postInitProps.push_back(kv);
             }
         }
@@ -1343,6 +1459,7 @@ bool EnsureMpv(PlayerContext& ctx)
 
 void DestroyMpv(PlayerContext& ctx)
 {
+    fast_perf::EndPlaybackHint();
     // Release the VPE chain (and its native windows) only. Do NOT re-route
     // the dying mpv onto the direct surface: the wid change is async, races
     // mpv_terminate_destroy, and the swapchain hot-swap it triggers connects
@@ -2196,6 +2313,213 @@ napi_value GetStreamMetrics(napi_env env, napi_callback_info /*info*/)
     return obj;
 }
 
+napi_value RegisterPushStream(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string suffix = (argc >= 1 && argv[0]) ? ToString(env, argv[0]) : "";
+    const std::string streamUrl = yp_stream::MpvStreamBridge::Instance().RegisterPushStream(suffix);
+    napi_value result = nullptr;
+    napi_create_string_utf8(env, streamUrl.c_str(), streamUrl.size(), &result);
+    return result;
+}
+
+napi_value PushStreamData(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value argv[4] = {nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    bool ok = false;
+    if (argc >= 2 && argv[0] && argv[1]) {
+        const std::string urlOrId = ToString(env, argv[0]);
+        void* bufData = nullptr;
+        size_t bufLen = 0;
+        if (napi_get_arraybuffer_info(env, argv[1], &bufData, &bufLen) == napi_ok && bufData) {
+            size_t offset = 0;
+            size_t length = bufLen;
+            if (argc >= 3 && argv[2]) {
+                int64_t offVal = 0;
+                if (napi_get_value_int64(env, argv[2], &offVal) == napi_ok && offVal >= 0) {
+                    offset = static_cast<size_t>(offVal);
+                }
+            }
+            if (argc >= 4 && argv[3]) {
+                int64_t lenVal = 0;
+                if (napi_get_value_int64(env, argv[3], &lenVal) == napi_ok && lenVal >= 0) {
+                    length = static_cast<size_t>(lenVal);
+                }
+            }
+            if (offset <= bufLen) {
+                const size_t safeLen = std::min(length, bufLen - offset);
+                ok = yp_stream::MpvStreamBridge::Instance().PushStreamData(
+                    urlOrId, static_cast<const uint8_t*>(bufData) + offset, safeLen);
+            }
+        }
+    }
+    napi_value result = nullptr;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
+napi_value FlushPushStreamWebm(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    int32_t pushed = 0;
+    if (argc >= 1 && argv[0]) {
+        const std::string urlOrId = ToString(env, argv[0]);
+        bool flushOutOfOrder = false;
+        if (argc >= 2 && argv[1]) {
+            napi_get_value_bool(env, argv[1], &flushOutOfOrder);
+        }
+        pushed = yp_stream::MpvStreamBridge::Instance().FlushPushStreamWebm(urlOrId, flushOutOfOrder);
+    }
+    napi_value result = nullptr;
+    napi_create_int32(env, pushed, &result);
+    return result;
+}
+
+napi_value FinishPushStream(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc >= 1 && argv[0]) {
+        yp_stream::MpvStreamBridge::Instance().FinishPushStream(ToString(env, argv[0]));
+    }
+    return Undefined(env);
+}
+
+void CallJsUmpEvent(napi_env env, napi_value jsCb, void* /*context*/, void* data)
+{
+    std::unique_ptr<yp_stream::SabrUmpEvent> ev(static_cast<yp_stream::SabrUmpEvent*>(data));
+    if (!env || !jsCb || !ev) {
+        return;
+    }
+    napi_value obj = nullptr;
+    if (napi_create_object(env, &obj) != napi_ok || !obj) {
+        return;
+    }
+    auto setInt32 = [&](const char* key, int32_t v) {
+        napi_value nv = nullptr;
+        napi_create_int32(env, v, &nv);
+        napi_set_named_property(env, obj, key, nv);
+    };
+    auto setInt64 = [&](const char* key, int64_t v) {
+        napi_value nv = nullptr;
+        napi_create_int64(env, v, &nv);
+        napi_set_named_property(env, obj, key, nv);
+    };
+    auto setBool = [&](const char* key, bool v) {
+        napi_value nv = nullptr;
+        napi_get_boolean(env, v, &nv);
+        napi_set_named_property(env, obj, key, nv);
+    };
+    auto setStr = [&](const char* key, const std::string& v) {
+        napi_value nv = nullptr;
+        napi_create_string_utf8(env, v.c_str(), v.size(), &nv);
+        napi_set_named_property(env, obj, key, nv);
+    };
+
+    setInt32("kind", static_cast<int32_t>(ev->kind));
+    if (ev->kind == yp_stream::SabrUmpEventKind::VideoMeta ||
+        ev->kind == yp_stream::SabrUmpEventKind::Segment) {
+        setBool("isVideo", ev->isVideo);
+        setBool("isInit", ev->isInit);
+        setInt64("seq", ev->seq);
+        setInt64("startMs", ev->startMs);
+        setInt64("durMs", ev->durMs);
+        setInt64("byteLength", ev->byteLength);
+        if (ev->kind == yp_stream::SabrUmpEventKind::Segment && !ev->data.empty()) {
+            void* abPtr = nullptr;
+            napi_value ab = nullptr;
+            if (napi_create_arraybuffer(env, ev->data.size(), &abPtr, &ab) == napi_ok && abPtr && ab) {
+                std::memcpy(abPtr, ev->data.data(), ev->data.size());
+                napi_set_named_property(env, obj, "data", ab);
+            }
+        }
+    } else {
+        setInt32("httpCode", ev->httpCode);
+        setInt64("totalBytes", ev->totalBytes);
+        setInt64("mediaBytes", ev->mediaBytes);
+        setInt32("nHdr", ev->nHdr);
+        setInt32("nMed", ev->nMed);
+        setInt32("nEnd", ev->nEnd);
+        setInt32("pendingCount", ev->pendingCount);
+        setInt64("backoffMs", ev->backoffMs);
+        setInt64("targetAudioAheadMs", ev->targetAudioAheadMs);
+        setInt64("targetVideoAheadMs", ev->targetVideoAheadMs);
+        setBool("endOfTrack", ev->endOfTrack);
+        setBool("aborted", ev->aborted);
+        setStr("redirect", ev->redirect);
+        setStr("errorType", ev->errorType);
+        setInt64("errorCode", ev->errorCode);
+    }
+
+    napi_value global = nullptr;
+    napi_get_undefined(env, &global);
+    napi_call_function(env, global, jsCb, 1, &obj, nullptr);
+}
+
+napi_value StartNativeUmpRound(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 3 && argv[0] && argv[1] && argv[2]) {
+        const std::string specJson = ToString(env, argv[0]);
+        void* bodyPtr = nullptr;
+        size_t bodyLen = 0;
+        std::vector<uint8_t> postBody;
+        if (napi_get_arraybuffer_info(env, argv[1], &bodyPtr, &bodyLen) == napi_ok && bodyPtr && bodyLen > 0) {
+            postBody.assign(static_cast<const uint8_t*>(bodyPtr),
+                            static_cast<const uint8_t*>(bodyPtr) + bodyLen);
+        }
+        napi_value workName = nullptr;
+        napi_create_string_utf8(env, "sabr-ump-event", NAPI_AUTO_LENGTH, &workName);
+        napi_threadsafe_function tsfn = nullptr;
+        if (napi_create_threadsafe_function(env, argv[2], nullptr, workName, 0, 1,
+                                            nullptr, nullptr, nullptr, CallJsUmpEvent, &tsfn) == napi_ok && tsfn) {
+            handle = static_cast<int64_t>(
+                yp_stream::MpvStreamBridge::Instance().StartNativeUmpRoundJson(
+                    specJson, std::move(postBody),
+                    [tsfn](yp_stream::SabrUmpEvent&& ev) {
+                        const bool isDone = (ev.kind == yp_stream::SabrUmpEventKind::Done);
+                        auto* heapEv = new yp_stream::SabrUmpEvent(std::move(ev));
+                        if (napi_call_threadsafe_function(tsfn, heapEv, napi_tsfn_blocking) != napi_ok) {
+                            delete heapEv;
+                        }
+                        if (isDone) {
+                            napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+                        }
+                    }));
+            if (handle == 0) {
+                napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+            }
+        }
+    }
+    napi_value result = nullptr;
+    napi_create_int64(env, handle, &result);
+    return result;
+}
+
+napi_value CancelNativeUmpRound(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc >= 1 && argv[0]) {
+        int64_t handle = 0;
+        if (napi_get_value_int64(env, argv[0], &handle) == napi_ok && handle > 0) {
+            yp_stream::MpvStreamBridge::Instance().CancelNativeUmpRound(static_cast<uint64_t>(handle));
+        }
+    }
+    return Undefined(env);
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     RegisterLogHandlerOnce();
@@ -2261,6 +2585,12 @@ napi_value Init(napi_env env, napi_value exports)
         {"command", nullptr, MpvCommand, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerDirectStream", nullptr, RegisterDirectStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerHlsStream", nullptr, RegisterHlsStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"registerPushStream", nullptr, RegisterPushStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"pushStreamData", nullptr, PushStreamData, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"flushPushStreamWebm", nullptr, FlushPushStreamWebm, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"finishPushStream", nullptr, FinishPushStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startNativeUmpRound", nullptr, StartNativeUmpRound, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cancelNativeUmpRound", nullptr, CancelNativeUmpRound, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"unregisterStream", nullptr, UnregisterStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"updateStreamProxy", nullptr, UpdateStreamProxy, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"abortAllStreams", nullptr, AbortAllStreams, nullptr, nullptr, nullptr, napi_default, nullptr},

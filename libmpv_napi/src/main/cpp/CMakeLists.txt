@@ -54,6 +54,7 @@ add_library(mpv_ohcodec_shim SHARED
 add_library(mpv_napi MODULE
     player_napi.cpp
     diag_log.cpp
+    fast_perf_hint.cpp
     global_napi.cpp
     media_info_napi.cpp
     mux_napi.cpp
@@ -63,6 +64,8 @@ add_library(mpv_napi MODULE
     stream/load_control.cpp
     stream/direct_range_stream.cpp
     stream/hls_live_stream.cpp
+    stream/push_stream_source.cpp
+    stream/sabr_ump_runner.cpp
     stream/mpv_stream_bridge.cpp
 )
 

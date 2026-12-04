@@ -319,6 +319,7 @@ MpvStreamBridge::MpvStreamBridge()
     bwEst_ = std::make_shared<BandwidthEstimator>();
     loadCtrl_ = std::make_shared<LoadController>();
     counters_ = std::make_shared<SharedStreamCounters>();
+    sabrRunner_ = std::make_unique<SabrUmpRunner>(http_);
 }
 
 std::string MpvStreamBridge::ExtractStreamId(const std::string& urlOrId)
@@ -419,6 +420,118 @@ std::string MpvStreamBridge::RegisterHlsStreamJson(const std::string& specJson)
     return "ypstream://" + id;
 }
 
+std::string MpvStreamBridge::RegisterPushStream(const std::string& suffix)
+{
+    const uint64_t num = seq_.fetch_add(1);
+    const std::string id = "yp_p_" + std::to_string(num);
+    auto src = std::make_shared<PushStreamSource>();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pushStreams_[id] = std::move(src);
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "RegisterPushStream id=%{public}s suffix=%{public}s",
+                 id.c_str(), suffix.c_str());
+    if (!suffix.empty()) {
+        return "ypstream://" + id + "/" + suffix;
+    }
+    return "ypstream://" + id;
+}
+
+bool MpvStreamBridge::PushStreamData(const std::string& urlOrId, const uint8_t* data, size_t len)
+{
+    const std::string id = ExtractStreamId(urlOrId);
+    if (id.empty()) return false;
+    std::shared_ptr<PushStreamSource> src;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = pushStreams_.find(id);
+        if (it != pushStreams_.end()) {
+            src = it->second;
+        }
+    }
+    if (!src) return false;
+    return src->PushRaw(data, len);
+}
+
+int32_t MpvStreamBridge::FlushPushStreamWebm(const std::string& urlOrId, bool flushOutOfOrder)
+{
+    const std::string id = ExtractStreamId(urlOrId);
+    if (id.empty()) return 0;
+    std::shared_ptr<PushStreamSource> src;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = pushStreams_.find(id);
+        if (it != pushStreams_.end()) {
+            src = it->second;
+        }
+    }
+    if (!src) return 0;
+    return src->FlushWebmOrdered(flushOutOfOrder);
+}
+
+void MpvStreamBridge::FinishPushStream(const std::string& urlOrId)
+{
+    const std::string id = ExtractStreamId(urlOrId);
+    if (id.empty()) return;
+    std::shared_ptr<PushStreamSource> src;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = pushStreams_.find(id);
+        if (it != pushStreams_.end()) {
+            src = it->second;
+        }
+    }
+    if (src) {
+        src->Finish();
+    }
+}
+
+uint64_t MpvStreamBridge::StartNativeUmpRoundJson(
+    const std::string& specJson,
+    std::vector<uint8_t> postBody,
+    SabrUmpEventCallback onEvent)
+{
+    if (!sabrRunner_) {
+        return 0;
+    }
+    JsonVal root;
+    MiniJsonParser parser(specJson);
+    if (!parser.Parse(root) || root.type != JsonVal::Type::Object) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "StartNativeUmpRoundJson: invalid JSON");
+        return 0;
+    }
+    SabrUmpRoundSpec spec;
+    spec.tag = root.Str("tag", "SABR");
+    spec.url = root.Str("url", "");
+    spec.userAgent = root.Str("userAgent", kDefaultUserAgent);
+    spec.videoItag = root.Int32("videoItag", 0);
+    spec.audioItag = root.Int32("audioItag", 140);
+    spec.isWebm = root.Bool("isWebm", false);
+    spec.webmPushStreamId = ExtractStreamId(root.Str("webmPushUrl", ""));
+    spec.connectTimeoutMs = root.Int32("connectTimeoutMs", 8000);
+    spec.readTimeoutMs = root.Int32("readTimeoutMs", 45000);
+    if (spec.url.empty()) {
+        return 0;
+    }
+    std::shared_ptr<PushStreamSource> webmPush;
+    if (!spec.webmPushStreamId.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = pushStreams_.find(spec.webmPushStreamId);
+        if (it != pushStreams_.end()) {
+            webmPush = it->second;
+        }
+    }
+    return sabrRunner_->StartRound(std::move(spec), std::move(postBody), std::move(webmPush), std::move(onEvent));
+}
+
+void MpvStreamBridge::CancelNativeUmpRound(uint64_t handle)
+{
+    if (sabrRunner_ && handle > 0) {
+        sabrRunner_->CancelRound(handle);
+    }
+}
+
 void MpvStreamBridge::UnregisterStream(const std::string& urlOrId)
 {
     const std::string id = ExtractStreamId(urlOrId);
@@ -429,6 +542,12 @@ void MpvStreamBridge::UnregisterStream(const std::string& urlOrId)
         std::lock_guard<std::mutex> lock(mutex_);
         specs_.erase(id);
         hlsSpecs_.erase(id);
+        if (auto pit = pushStreams_.find(id); pit != pushStreams_.end()) {
+            if (pit->second) {
+                toCancel.push_back(pit->second);
+            }
+            pushStreams_.erase(pit);
+        }
         auto it = activeSources_.find(id);
         if (it != activeSources_.end()) {
             for (const auto& wp : it->second) {
@@ -473,6 +592,9 @@ void MpvStreamBridge::UpdateProxyJson(const std::string& proxyJson)
 
 void MpvStreamBridge::AbortAllInFlight()
 {
+    if (sabrRunner_) {
+        sabrRunner_->CancelAll();
+    }
     if (http_) {
         http_->CancelAllInFlight(http_->CurrentEpoch() + 1);
     }
@@ -510,6 +632,8 @@ int MpvStreamBridge::OpenRoCallback(void* /*userData*/, char* uri, mpv_stream_cb
         } else if (auto hit = self.hlsSpecs_.find(id); hit != self.hlsSpecs_.end()) {
             src = std::make_shared<HlsLiveStream>(
                 hit->second, self.http_, self.bwEst_, self.counters_);
+        } else if (auto pit = self.pushStreams_.find(id); pit != self.pushStreams_.end()) {
+            src = pit->second;
         } else {
             OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
                          "OpenRoCallback: unknown stream id=%{public}s", id.c_str());

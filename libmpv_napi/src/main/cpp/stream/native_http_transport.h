@@ -11,6 +11,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace yp_stream {
 
@@ -91,6 +92,17 @@ public:
         int64_t rangeEnd,
         const std::map<std::string, std::string>& headers,
         const std::string& userAgent,
+        uint64_t expectedEpoch,
+        const std::atomic<bool>& localAbort,
+        const HttpChunkSink& sink);
+
+    HttpFetchResult PostBinaryStream(
+        const std::string& url,
+        const std::vector<uint8_t>& body,
+        const std::map<std::string, std::string>& headers,
+        const std::string& userAgent,
+        int32_t connectTimeoutMs,
+        int32_t readTimeoutMs,
         uint64_t expectedEpoch,
         const std::atomic<bool>& localAbort,
         const HttpChunkSink& sink);

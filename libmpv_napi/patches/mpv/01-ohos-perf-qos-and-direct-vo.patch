@@ -1,0 +1,881 @@
+diff --git a/audio/out/ao_ohaudio.c b/audio/out/ao_ohaudio.c
+index 5010eef..bf52417 100644
+--- a/audio/out/ao_ohaudio.c
++++ b/audio/out/ao_ohaudio.c
+@@ -29,6 +29,9 @@
+ 
+ #include <ohaudio/native_audiorenderer.h>
+ #include <ohaudio/native_audiostreambuilder.h>
++#ifdef __OHOS__
++#include <qos/qos.h>
++#endif
+ 
+ struct priv {
+     OH_AudioStreamBuilder* builder;
+@@ -83,6 +86,14 @@ static OH_AudioData_Callback_Result audio_on_write_callback(
+     struct ao* ao = userData;
+     struct priv* p = ao->priv;
+ 
++#ifdef __OHOS__
++    static _Thread_local bool qos_applied = false;
++    if (!qos_applied) {
++        OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++        qos_applied = true;
++    }
++#endif
++
+     int samples = audioDataSize / ao->sstride;
+     int64_t now = mp_time_ns();
+     int64_t written = p->written_frames;
+diff --git a/demux/demux.c b/demux/demux.c
+index d1accba..a7d545e 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -44,6 +44,9 @@
+ 
+ #include "stream/stream.h"
+ #include "demux.h"
++#ifdef __OHOS__
++#include <qos/qos.h>
++#endif
+ #include "packet_pool.h"
+ #include "timeline.h"
+ #include "stheader.h"
+@@ -2556,6 +2559,9 @@ static MP_THREAD_VOID demux_thread(void *pctx)
+ {
+     struct demux_internal *in = pctx;
+     mp_thread_set_name("demux");
++#ifdef __OHOS__
++    OH_QoS_SetThreadQoS(QOS_USER_INITIATED);
++#endif
+     mp_mutex_lock(&in->lock);
+ 
+     stats_register_thread_cputime(in->stats, "thread");
+diff --git a/meson.build b/meson.build
+index 1e9c7c4..2d39cef 100644
+--- a/meson.build
++++ b/meson.build
+@@ -485,9 +485,12 @@ if features['ohos']
+                      cc.find_library('native_media_vdec'),
+                      cc.find_library('native_buffer'),
+                      cc.find_library('native_image'),
+-                     cc.find_library('native_window')]
++                     cc.find_library('native_window'),
++                     cc.find_library('qos'),
++                     cc.find_library('hilog_ndk.z')]
+     sources += files('audio/out/ao_ohaudio.c',
+                      'video/out/ohos_common.c',
++                     'video/out/vo_ohos_direct.c',
+                      'video/out/hwdec/hwdec_ohcodec.c')
+ endif
+ 
+diff --git a/player/client.c b/player/client.c
+index e23b98b..ecf4766 100644
+--- a/player/client.c
++++ b/player/client.c
+@@ -46,6 +46,9 @@
+ #include "command.h"
+ #include "core.h"
+ #include "client.h"
++#ifdef __OHOS__
++#include <qos/qos.h>
++#endif
+ 
+ /*
+  * Locking hierarchy:
+@@ -591,6 +594,9 @@ static MP_THREAD_VOID core_thread(void *p)
+     struct MPContext *mpctx = p;
+ 
+     mp_thread_set_name("core");
++#ifdef __OHOS__
++    OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++#endif
+ 
+     while (!mpctx->initialized && mpctx->stop_play != PT_QUIT)
+         mp_idle(mpctx);
+diff --git a/video/out/ohos_common.c b/video/out/ohos_common.c
+index 59f62c5..73ba073 100644
+--- a/video/out/ohos_common.c
++++ b/video/out/ohos_common.c
+@@ -166,6 +166,10 @@ bool vo_ohos_init(struct vo *vo)
+         MP_FATAL(ctx, "Failed to create OHNativeWindow\n");
+         goto fail;
+     }
++    OH_NativeWindow_NativeWindowHandleOpt(ctx->native_window, SET_SOURCE_TYPE,
++                                          OH_SURFACE_SOURCE_VIDEO);
++    OH_NativeWindow_NativeWindowSetScalingModeV2(ctx->native_window,
++                                                 OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
+ 
+     return true;
+ fail:
+diff --git a/video/out/vo.c b/video/out/vo.c
+index c9cde30..508fc11 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -38,6 +38,9 @@
+ #include "input/input.h"
+ #include "options/m_config.h"
+ #include "common/msg.h"
++#ifdef __OHOS__
++#include <qos/qos.h>
++#endif
+ #include "common/global.h"
+ #include "common/stats.h"
+ #include "video/hwdec.h"
+@@ -52,6 +55,7 @@ extern const struct vo_driver video_out_vdpau;
+ extern const struct vo_driver video_out_xv;
+ extern const struct vo_driver video_out_gpu;
+ extern const struct vo_driver video_out_gpu_next;
++extern const struct vo_driver video_out_ohos_direct;
+ extern const struct vo_driver video_out_libmpv;
+ extern const struct vo_driver video_out_null;
+ extern const struct vo_driver video_out_image;
+@@ -88,6 +92,9 @@ static const struct vo_driver *const video_out_drivers[] =
+ #if HAVE_ANDROID
+     &video_out_mediacodec_embed,
+ #endif
++#if HAVE_OHOS
++    &video_out_ohos_direct,
++#endif
+ #if HAVE_SDL2_VIDEO
+     &video_out_sdl,
+ #endif
+@@ -1121,6 +1128,9 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+     bool vo_paused = false;
+ 
+     mp_thread_set_name("vo");
++#ifdef __OHOS__
++    OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++#endif
+ 
+     if (vo->driver->get_image) {
+         in->dr_helper = dr_helper_create(in->dispatch, get_image_vo, vo);
+diff --git a/video/out/vulkan/context_ohos.c b/video/out/vulkan/context_ohos.c
+index 6b063f6..c8ef758 100644
+--- a/video/out/vulkan/context_ohos.c
++++ b/video/out/vulkan/context_ohos.c
+@@ -90,6 +90,11 @@ static bool ohos_reconfig(struct ra_ctx *ctx)
+     if (!vo_ohos_surface_size(ctx->vo, &w, &h))
+         return false;
+ 
++    // Do NOT call SET_BUFFER_GEOMETRY on a Vulkan OHNativeWindow: pinning it
++    // locks BufferQueue allocation to the old portrait geometry (e.g. 1316x740)
++    // whenever VulkanSwapchainLayer auto-recreates the swapchain on rotation
++    // (VK_SUBOPTIMAL_KHR) before ohos_reconfig runs, causing a 2832x1316
++    // viewport to render into a 1316x740 buffer (shifted right & clipped).
+     bool ok = ra_vk_ctx_resize(ctx, w, h);
+     vo_ohos_invalidate_color(ctx->vo);
+     return ok;
+diff --git a/video/out/vo_ohos_direct.c b/video/out/vo_ohos_direct.c
+new file mode 100644
+index 0000000..eafc479
+--- /dev/null
++++ b/video/out/vo_ohos_direct.c
+@@ -0,0 +1,707 @@
++/*
++ * Direct zero-GPU OHNativeWindow video output driver for HarmonyOS.
++ *
++ * Packs software-decoded 8-bit (YUV420P/NV12) and 10-bit HDR (YUV420P10/P010)
++ * frames directly into DMA-BUF OHNativeWindowBuffers (YCBCR_420_SP / YCBCR_P010)
++ * using ARM64 NEON vector instructions and flushes them straight to OHOS DPU/HWC
++ * for hardware YUV->RGB conversion, scaling, letterboxing, and HDR10/HLG display
++ * with zero Maleoon GPU load.
++ */
++
++#include <errno.h>
++#include <poll.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <unistd.h>
++
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
++#include <hilog/log.h>
++#include <libplacebo/colorspace.h>
++#include <native_buffer/buffer_common.h>
++#include <native_buffer/native_buffer.h>
++#include <native_window/external_window.h>
++#include <qos/qos.h>
++
++#include "common/msg.h"
++#include "options/m_option.h"
++#include "osdep/timer.h"
++#include "video/fmt-conversion.h"
++#include "video/img_format.h"
++#include "video/mp_image.h"
++#include "vo.h"
++
++struct priv {
++    OHNativeWindow *native_window;
++    OHNativeWindowBuffer *pending_buf;
++    int64_t current_wid;
++
++    struct mp_image_params last_params;
++    bool has_params;
++
++    int configured_w;
++    int configured_h;
++    int configured_fmt; // OH_NativeBuffer_Format
++    bool is_10bit;
++    bool color_configured;
++    OH_NativeBuffer_ColorSpace color_space;
++    OH_NativeBuffer_MetadataType metadata_type;
++    float hdr_brightness;
++    bool last_crop_mode;
++    bool logged_layout;
++
++    uint64_t frame_count;
++    int64_t total_req_us;
++    int64_t total_copy_us;
++    int64_t total_unmap_us;
++    int64_t total_flush_us;
++};
++
++static bool is_hdr_transfer(enum pl_color_transfer trc)
++{
++    return trc == PL_COLOR_TRC_PQ || trc == PL_COLOR_TRC_HLG;
++}
++
++static OH_NativeBuffer_ColorSpace map_yuv_colorspace(const struct mp_image_params *params)
++{
++    struct pl_color_space csp = params->color;
++    pl_color_space_infer(&csp);
++    bool full = (params->repr.levels == PL_COLOR_LEVELS_FULL);
++
++    if (csp.transfer == PL_COLOR_TRC_PQ) {
++        return full ? OH_COLORSPACE_BT2020_PQ_FULL : OH_COLORSPACE_BT2020_PQ_LIMIT;
++    }
++    if (csp.transfer == PL_COLOR_TRC_HLG) {
++        return full ? OH_COLORSPACE_BT2020_HLG_FULL : OH_COLORSPACE_BT2020_HLG_LIMIT;
++    }
++    if (params->repr.sys == PL_COLOR_SYSTEM_BT_601) {
++        return full ? OH_COLORSPACE_BT601_EBU_FULL : OH_COLORSPACE_BT601_EBU_LIMIT;
++    }
++    return full ? OH_COLORSPACE_BT709_FULL : OH_COLORSPACE_BT709_LIMIT;
++}
++
++static OH_NativeBuffer_StaticMetadata build_static_metadata(const struct pl_color_space *color)
++{
++    struct pl_raw_primaries prim = color->hdr.prim;
++    if (!pl_primaries_valid(&prim)) {
++        const struct pl_raw_primaries *container = pl_raw_primaries_get(color->primaries);
++        if (!container)
++            container = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
++        prim = *container;
++    }
++
++    return (OH_NativeBuffer_StaticMetadata){
++        .smpte2086 = {
++            .displayPrimaryRed = {prim.red.x, prim.red.y},
++            .displayPrimaryGreen = {prim.green.x, prim.green.y},
++            .displayPrimaryBlue = {prim.blue.x, prim.blue.y},
++            .whitePoint = {prim.white.x, prim.white.y},
++            .maxLuminance = color->hdr.max_luma,
++            .minLuminance = color->hdr.min_luma,
++        },
++        .cta861 = {
++            .maxContentLightLevel = color->hdr.max_cll,
++            .maxFrameAverageLightLevel = color->hdr.max_fall,
++        },
++    };
++}
++
++static void abort_pending_buffer(struct priv *p)
++{
++    if (p->pending_buf && p->native_window) {
++        OH_NativeWindow_NativeWindowAbortBuffer(p->native_window, p->pending_buf);
++        p->pending_buf = NULL;
++    }
++}
++
++static void wait_and_close_fence(int fence_fd)
++{
++    if (fence_fd < 0)
++        return;
++    struct pollfd pfd = {
++        .fd = fence_fd,
++        .events = POLLIN,
++        .revents = 0,
++    };
++    int ret;
++    do {
++        ret = poll(&pfd, 1, 200);
++    } while (ret < 0 && errno == EINTR);
++    close(fence_fd);
++}
++
++static void apply_scaling_mode(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->native_window)
++        return;
++    bool crop = vo->opts && vo->opts->panscan > 0.01f;
++    OHScalingModeV2 mode = crop ? OH_SCALING_MODE_SCALE_CROP_V2 : OH_SCALING_MODE_SCALE_FIT_V2;
++    OH_NativeWindow_NativeWindowSetScalingModeV2(p->native_window, mode);
++    p->last_crop_mode = crop;
++}
++
++static void configure_window_color(struct vo *vo, const struct mp_image_params *params)
++{
++    struct priv *p = vo->priv;
++    struct pl_color_space color = params->color;
++    pl_color_space_infer(&color);
++
++    bool hdr = is_hdr_transfer(color.transfer);
++    OH_NativeBuffer_ColorSpace cs = map_yuv_colorspace(params);
++    OH_NativeBuffer_MetadataType mt = hdr
++        ? (color.transfer == PL_COLOR_TRC_HLG ? OH_VIDEO_HDR_HLG : OH_VIDEO_HDR_HDR10)
++        : OH_VIDEO_NONE;
++    float brightness = hdr ? 1.0f : 0.0f;
++
++    int ret_cs = OH_NativeWindow_SetColorSpace(p->native_window, cs);
++    int ret_mt = OH_NativeWindow_SetMetadataValue(p->native_window, OH_HDR_METADATA_TYPE,
++                                                  sizeof(mt), (uint8_t *)&mt);
++    int ret_sm = 0;
++    if (hdr) {
++        OH_NativeBuffer_StaticMetadata sm = build_static_metadata(&color);
++        ret_sm = OH_NativeWindow_SetMetadataValue(p->native_window, OH_HDR_STATIC_METADATA,
++                                                  sizeof(sm), (uint8_t *)&sm);
++    }
++    int ret_br = OH_NativeWindow_NativeWindowHandleOpt(
++        p->native_window, SET_HDR_WHITE_POINT_BRIGHTNESS, brightness);
++
++    p->color_space = cs;
++    p->metadata_type = mt;
++    p->hdr_brightness = brightness;
++    p->color_configured = true;
++
++    OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                 "color cs=%{public}d(ret=%{public}d) mt=%{public}d(ret=%{public}d) sm(ret=%{public}d) br=%{public}.1f(ret=%{public}d)",
++                 (int)cs, ret_cs, (int)mt, ret_mt, ret_sm, brightness, ret_br);
++}
++
++static void pack_yuv420p_to_nv12(const struct mp_image *mpi, bool swap_uv,
++                                 uint8_t *dst_y, uint32_t dst_y_stride,
++                                 uint8_t *dst_uv, uint32_t dst_uv_stride)
++{
++    const int w = mpi->w;
++    const int h = mpi->h;
++    const uint8_t *src_y = mpi->planes[0];
++    const int src_y_stride = mpi->stride[0];
++
++    if ((uint32_t)src_y_stride == dst_y_stride) {
++        memcpy(dst_y, src_y, (size_t)dst_y_stride * (size_t)h);
++    } else {
++        for (int y = 0; y < h; y++) {
++            memcpy(dst_y + (size_t)y * dst_y_stride,
++                   src_y + (size_t)y * (size_t)src_y_stride, (size_t)w);
++        }
++    }
++
++    const int cw = (w + 1) / 2;
++    const int ch = (h + 1) / 2;
++    const int u_idx = swap_uv ? 2 : 1;
++    const int v_idx = swap_uv ? 1 : 2;
++    const uint8_t *src_u = mpi->planes[u_idx];
++    const uint8_t *src_v = mpi->planes[v_idx];
++    const int src_u_stride = mpi->stride[u_idx];
++    const int src_v_stride = mpi->stride[v_idx];
++
++    for (int y = 0; y < ch; y++) {
++        const uint8_t *su = src_u + (size_t)y * (size_t)src_u_stride;
++        const uint8_t *sv = src_v + (size_t)y * (size_t)src_v_stride;
++        uint8_t *duv = dst_uv + (size_t)y * dst_uv_stride;
++        int x = 0;
++#if defined(__aarch64__)
++        for (; x + 16 <= cw; x += 16) {
++            uint8x16x2_t uv;
++            uv.val[0] = vld1q_u8(su + x);
++            uv.val[1] = vld1q_u8(sv + x);
++            vst2q_u8(duv + x * 2, uv);
++        }
++#endif
++        for (; x < cw; x++) {
++            duv[x * 2] = su[x];
++            duv[x * 2 + 1] = sv[x];
++        }
++    }
++}
++
++static void copy_semiplanar(const struct mp_image *mpi, int bytes_per_sample,
++                            uint8_t *dst_y, uint32_t dst_y_stride,
++                            uint8_t *dst_uv, uint32_t dst_uv_stride)
++{
++    const int w = mpi->w;
++    const int h = mpi->h;
++    const size_t y_row_bytes = (size_t)w * (size_t)bytes_per_sample;
++    const uint8_t *src_y = mpi->planes[0];
++    const int src_y_stride = mpi->stride[0];
++
++    if ((uint32_t)src_y_stride == dst_y_stride) {
++        memcpy(dst_y, src_y, (size_t)dst_y_stride * (size_t)h);
++    } else {
++        for (int y = 0; y < h; y++) {
++            memcpy(dst_y + (size_t)y * dst_y_stride,
++                   src_y + (size_t)y * (size_t)src_y_stride, y_row_bytes);
++        }
++    }
++
++    const int ch = (h + 1) / 2;
++    const size_t uv_row_bytes = (size_t)((w + 1) / 2) * 2 * (size_t)bytes_per_sample;
++    const uint8_t *src_uv = mpi->planes[1];
++    const int src_uv_stride = mpi->stride[1];
++    if ((uint32_t)src_uv_stride == dst_uv_stride) {
++        memcpy(dst_uv, src_uv, (size_t)dst_uv_stride * (size_t)ch);
++    } else {
++        for (int y = 0; y < ch; y++) {
++            memcpy(dst_uv + (size_t)y * dst_uv_stride,
++                   src_uv + (size_t)y * (size_t)src_uv_stride, uv_row_bytes);
++        }
++    }
++}
++
++static void pack_yuv420p10_to_p010(const struct mp_image *mpi, bool swap_uv,
++                                   uint8_t *dst_y_bytes, uint32_t dst_y_stride,
++                                   uint8_t *dst_uv_bytes, uint32_t dst_uv_stride)
++{
++    const int w = mpi->w;
++    const int h = mpi->h;
++    const uint8_t *src_y_bytes = mpi->planes[0];
++    const int src_y_stride = mpi->stride[0];
++
++    for (int y = 0; y < h; y++) {
++        const uint16_t *sy = (const uint16_t *)(src_y_bytes + (size_t)y * (size_t)src_y_stride);
++        uint16_t *dy = (uint16_t *)(dst_y_bytes + (size_t)y * dst_y_stride);
++        int x = 0;
++#if defined(__aarch64__)
++        for (; x + 16 <= w; x += 16) {
++            __builtin_prefetch(sy + x + 64, 0, 0);
++            uint16x8_t v0 = vshlq_n_u16(vld1q_u16(sy + x), 6);
++            uint16x8_t v1 = vshlq_n_u16(vld1q_u16(sy + x + 8), 6);
++            vst1q_u16(dy + x, v0);
++            vst1q_u16(dy + x + 8, v1);
++        }
++        for (; x + 8 <= w; x += 8) {
++            vst1q_u16(dy + x, vshlq_n_u16(vld1q_u16(sy + x), 6));
++        }
++#endif
++        for (; x < w; x++) {
++            dy[x] = (uint16_t)(sy[x] << 6);
++        }
++    }
++
++    const int cw = (w + 1) / 2;
++    const int ch = (h + 1) / 2;
++    const int u_idx = swap_uv ? 2 : 1;
++    const int v_idx = swap_uv ? 1 : 2;
++    const uint8_t *src_u_bytes = mpi->planes[u_idx];
++    const uint8_t *src_v_bytes = mpi->planes[v_idx];
++    const int src_u_stride = mpi->stride[u_idx];
++    const int src_v_stride = mpi->stride[v_idx];
++
++    for (int y = 0; y < ch; y++) {
++        const uint16_t *su = (const uint16_t *)(src_u_bytes + (size_t)y * (size_t)src_u_stride);
++        const uint16_t *sv = (const uint16_t *)(src_v_bytes + (size_t)y * (size_t)src_v_stride);
++        uint16_t *duv = (uint16_t *)(dst_uv_bytes + (size_t)y * dst_uv_stride);
++        int x = 0;
++#if defined(__aarch64__)
++        for (; x + 8 <= cw; x += 8) {
++            __builtin_prefetch(su + x + 32, 0, 0);
++            __builtin_prefetch(sv + x + 32, 0, 0);
++            uint16x8x2_t uv;
++            uv.val[0] = vshlq_n_u16(vld1q_u16(su + x), 6);
++            uv.val[1] = vshlq_n_u16(vld1q_u16(sv + x), 6);
++            vst2q_u16(duv + x * 2, uv);
++        }
++#endif
++        for (; x < cw; x++) {
++            duv[x * 2] = (uint16_t)(su[x] << 6);
++            duv[x * 2 + 1] = (uint16_t)(sv[x] << 6);
++        }
++    }
++}
++
++static int configure_window_buffers(struct vo *vo, const struct mp_image_params *params)
++{
++    struct priv *p = vo->priv;
++    if (!p->native_window || !params || params->w <= 0 || params->h <= 0)
++        return -1;
++
++    enum AVPixelFormat pixfmt = imgfmt2pixfmt(params->imgfmt);
++    bool is_10bit = (pixfmt == AV_PIX_FMT_YUV420P10 || pixfmt == AV_PIX_FMT_P010);
++    int32_t oh_fmt = is_10bit ? NATIVEBUFFER_PIXEL_FMT_YCBCR_P010
++                              : NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP;
++    int32_t buf_w = (params->w + 1) & ~1;
++    int32_t buf_h = (params->h + 1) & ~1;
++
++    // Omit CPU_READ_OFTEN: we perform sequential write-only NEON packing into
++    // DMA-BUF; write-combining avoids RFO cache fetches & large unmap flushes.
++    uint64_t usage = NATIVEBUFFER_USAGE_CPU_READ | NATIVEBUFFER_USAGE_CPU_WRITE |
++                     NATIVEBUFFER_USAGE_MEM_DMA | NATIVEBUFFER_USAGE_HW_TEXTURE;
++
++    int32_t r_usage = OH_NativeWindow_NativeWindowHandleOpt(p->native_window, SET_USAGE, usage);
++    int32_t r_fmt = OH_NativeWindow_NativeWindowHandleOpt(p->native_window, SET_FORMAT, oh_fmt);
++    int32_t r_geo = OH_NativeWindow_NativeWindowHandleOpt(p->native_window, SET_BUFFER_GEOMETRY,
++                                                          buf_w, buf_h);
++    OH_NativeWindow_NativeWindowHandleOpt(p->native_window, SET_SOURCE_TYPE,
++                                          OH_SURFACE_SOURCE_VIDEO);
++    apply_scaling_mode(vo);
++    configure_window_color(vo, params);
++
++    p->configured_w = buf_w;
++    p->configured_h = buf_h;
++    p->configured_fmt = oh_fmt;
++    p->is_10bit = is_10bit;
++    p->logged_layout = false;
++
++    vo->dwidth = buf_w;
++    vo->dheight = buf_h;
++
++    OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                 "reconfig %{public}dx%{public}d pixfmt=%{public}d ohFmt=%{public}d(%{public}s) usage=%{public}d fmt=%{public}d geo=%{public}d",
++                 buf_w, buf_h, (int)pixfmt, oh_fmt, is_10bit ? "P010" : "NV12",
++                 r_usage, r_fmt, r_geo);
++
++    if (r_fmt != 0 || r_geo != 0) {
++        MP_ERR(vo, "ohos-direct: configure buffer failed fmt=%d geo=%d\n", r_fmt, r_geo);
++        return -1;
++    }
++    return 0;
++}
++
++static bool reopen_window_if_wid_changed(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!vo->opts || vo->opts->WinID == 0 || vo->opts->WinID == -1 ||
++        vo->opts->WinID == p->current_wid) {
++        return true;
++    }
++
++    abort_pending_buffer(p);
++    if (p->native_window) {
++        OH_NativeWindow_DestroyNativeWindow(p->native_window);
++        p->native_window = NULL;
++    }
++
++    uint64_t surface = 0;
++    memcpy(&surface, &vo->opts->WinID, sizeof(vo->opts->WinID));
++    int32_t ret = OH_NativeWindow_CreateNativeWindowFromSurfaceId(surface, &p->native_window);
++    if (ret != 0 || !p->native_window) {
++        OH_LOG_Print(LOG_APP, LOG_ERROR, 0xFF00, "vo-ohos-direct",
++                     "wid hot-swap failed wid=%{public}llu ret=%{public}d",
++                     (unsigned long long)surface, ret);
++        return false;
++    }
++    p->current_wid = vo->opts->WinID;
++    OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                 "wid hot-swap ok wid=%{public}llu", (unsigned long long)surface);
++    if (p->has_params) {
++        return configure_window_buffers(vo, &p->last_params) == 0;
++    }
++    OH_NativeWindow_NativeWindowHandleOpt(p->native_window, SET_SOURCE_TYPE,
++                                          OH_SURFACE_SOURCE_VIDEO);
++    apply_scaling_mode(vo);
++    return true;
++}
++
++static int preinit(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++    if (vo->opts->WinID == 0 || vo->opts->WinID == -1) {
++        MP_ERR(vo, "ohos-direct: missing surface wid\n");
++        return -1;
++    }
++
++    uint64_t surface = 0;
++    memcpy(&surface, &vo->opts->WinID, sizeof(vo->opts->WinID));
++    int32_t ret = OH_NativeWindow_CreateNativeWindowFromSurfaceId(surface, &p->native_window);
++    if (ret != 0 || !p->native_window) {
++        MP_ERR(vo, "ohos-direct: CreateNativeWindowFromSurfaceId failed (%d)\n", ret);
++        return -1;
++    }
++
++    p->current_wid = vo->opts->WinID;
++    OH_NativeWindow_NativeWindowHandleOpt(p->native_window, SET_SOURCE_TYPE,
++                                          OH_SURFACE_SOURCE_VIDEO);
++    apply_scaling_mode(vo);
++    OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                 "preinit ok wid=%{public}llu", (unsigned long long)surface);
++    return 0;
++}
++
++static int query_format(struct vo *vo, int format)
++{
++    enum AVPixelFormat pixfmt = imgfmt2pixfmt(format);
++    if (pixfmt == AV_PIX_FMT_YUV420P ||
++        pixfmt == AV_PIX_FMT_NV12 ||
++        pixfmt == AV_PIX_FMT_YUV420P10 ||
++        pixfmt == AV_PIX_FMT_P010) {
++        return 1;
++    }
++    return 0;
++}
++
++static int reconfig(struct vo *vo, struct mp_image_params *params)
++{
++    struct priv *p = vo->priv;
++    if (!params || params->w <= 0 || params->h <= 0)
++        return -1;
++
++    abort_pending_buffer(p);
++    p->last_params = *params;
++    p->has_params = true;
++    if (!reopen_window_if_wid_changed(vo))
++        return -1;
++    return configure_window_buffers(vo, params);
++}
++
++static bool draw_frame(struct vo *vo, struct vo_frame *frame)
++{
++    struct priv *p = vo->priv;
++    if (!frame || !frame->current)
++        return VO_TRUE;
++
++    // On redraw / pause, the previously flushed buffer stays on screen in HWC.
++    if (frame->redraw)
++        return VO_TRUE;
++
++    if (!reopen_window_if_wid_changed(vo) || !p->native_window)
++        return VO_FALSE;
++
++    struct mp_image *mpi = frame->current;
++    abort_pending_buffer(p);
++
++    // ArkUI XComponent resize/rotation/fullscreen internally overwrites
++    // SET_BUFFER_GEOMETRY on the underlying OHNativeWindow to the view's pixel
++    // size. Re-assert video geometry before requesting a buffer, and verify the
++    // returned OH_NativeBuffer_Config before writing any pixels.
++    int32_t cur_h = 0, cur_w = 0, cur_fmt = 0;
++    OH_NativeWindow_NativeWindowHandleOpt(p->native_window, GET_BUFFER_GEOMETRY, &cur_h, &cur_w);
++    OH_NativeWindow_NativeWindowHandleOpt(p->native_window, GET_FORMAT, &cur_fmt);
++    if ((cur_w != p->configured_w || cur_h != p->configured_h || cur_fmt != p->configured_fmt) &&
++        p->has_params) {
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                     "surface geometry drifted %{public}dx%{public}d(fmt=%{public}d) -> restoring %{public}dx%{public}d(fmt=%{public}d)",
++                     cur_w, cur_h, cur_fmt, p->configured_w, p->configured_h, p->configured_fmt);
++        configure_window_buffers(vo, &p->last_params);
++    }
++
++    int64_t t0 = mp_time_ns() / 1000;
++    OHNativeWindowBuffer *nwbuf = NULL;
++    OH_NativeBuffer *nbuf = NULL;
++    OH_NativeBuffer_Config cfg;
++    memset(&cfg, 0, sizeof(cfg));
++
++    for (int attempt = 0; attempt < 4; attempt++) {
++        int fence_fd = -1;
++        int32_t req_ret = OH_NativeWindow_NativeWindowRequestBuffer(p->native_window, &nwbuf, &fence_fd);
++        if (req_ret != 0 || !nwbuf) {
++            if (fence_fd >= 0)
++                close(fence_fd);
++            OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "vo-ohos-direct",
++                         "RequestBuffer failed ret=%{public}d", req_ret);
++            return VO_FALSE;
++        }
++        wait_and_close_fence(fence_fd);
++
++        int32_t conv_ret = OH_NativeBuffer_FromNativeWindowBuffer(nwbuf, &nbuf);
++        if (conv_ret != 0 || !nbuf) {
++            OH_NativeWindow_NativeWindowAbortBuffer(p->native_window, nwbuf);
++            OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "vo-ohos-direct",
++                         "FromNativeWindowBuffer failed ret=%{public}d", conv_ret);
++            return VO_FALSE;
++        }
++
++        memset(&cfg, 0, sizeof(cfg));
++        OH_NativeBuffer_GetConfig(nbuf, &cfg);
++        if (cfg.width >= mpi->w && cfg.height >= mpi->h && cfg.format == p->configured_fmt) {
++            break;
++        }
++        OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "vo-ohos-direct",
++                     "buffer mismatch attempt=%{public}d got %{public}dx%{public}d(fmt=%{public}d) need %{public}dx%{public}d(fmt=%{public}d)",
++                     attempt, cfg.width, cfg.height, cfg.format, mpi->w, mpi->h, p->configured_fmt);
++        OH_NativeWindow_NativeWindowAbortBuffer(p->native_window, nwbuf);
++        nwbuf = NULL;
++        nbuf = NULL;
++        if (p->has_params) {
++            configure_window_buffers(vo, &p->last_params);
++        }
++    }
++    if (!nwbuf || !nbuf) {
++        return VO_FALSE;
++    }
++    int64_t t1 = mp_time_ns() / 1000;
++
++    void *vir_addr = NULL;
++    OH_NativeBuffer_Planes planes;
++    memset(&planes, 0, sizeof(planes));
++    uint8_t *dst_y = NULL;
++    uint8_t *dst_uv = NULL;
++    uint32_t dst_y_stride = 0;
++    uint32_t dst_uv_stride = 0;
++    bool swap_uv = false;
++    const uint32_t min_y_stride = (uint32_t)p->configured_w * (p->is_10bit ? 2u : 1u);
++
++    int32_t map_ret = OH_NativeBuffer_MapPlanes(nbuf, &vir_addr, &planes);
++    if (map_ret == 0 && vir_addr && planes.planeCount >= 2) {
++        // HiSilicon/OHOS gralloc quirk: rowStride and columnStride are swapped in
++        // OH_NativeBuffer_Plane (rowStride holds pixel stride 1/2/4 while
++        // columnStride holds the actual line stride in bytes). Pick whichever
++        // field is >= min_y_stride, falling back to cfg.stride.
++        dst_y = (uint8_t *)vir_addr + planes.planes[0].offset;
++        if (planes.planes[0].rowStride >= min_y_stride) {
++            dst_y_stride = planes.planes[0].rowStride;
++        } else if (planes.planes[0].columnStride >= min_y_stride) {
++            dst_y_stride = planes.planes[0].columnStride;
++        } else if (cfg.stride >= (int32_t)min_y_stride) {
++            dst_y_stride = (uint32_t)cfg.stride;
++        } else {
++            dst_y_stride = min_y_stride;
++        }
++
++        int uv_idx = 1;
++        uint64_t uv_off = planes.planes[1].offset;
++        if (planes.planeCount >= 3 && planes.planes[2].offset < planes.planes[1].offset) {
++            uv_idx = 2;
++            uv_off = planes.planes[2].offset;
++            swap_uv = true;
++        }
++        dst_uv = (uint8_t *)vir_addr + uv_off;
++        if (planes.planes[uv_idx].rowStride >= min_y_stride) {
++            dst_uv_stride = planes.planes[uv_idx].rowStride;
++        } else if (planes.planes[uv_idx].columnStride >= min_y_stride) {
++            dst_uv_stride = planes.planes[uv_idx].columnStride;
++        } else {
++            dst_uv_stride = dst_y_stride;
++        }
++    } else {
++        if (map_ret == 0 && vir_addr)
++            OH_NativeBuffer_Unmap(nbuf);
++        vir_addr = NULL;
++        map_ret = OH_NativeBuffer_Map(nbuf, &vir_addr);
++        if (map_ret != 0 || !vir_addr) {
++            OH_NativeWindow_NativeWindowAbortBuffer(p->native_window, nwbuf);
++            OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "vo-ohos-direct",
++                         "Map failed ret=%{public}d", map_ret);
++            return VO_FALSE;
++        }
++        dst_y = (uint8_t *)vir_addr;
++        dst_y_stride = cfg.stride >= (int32_t)min_y_stride ? (uint32_t)cfg.stride : min_y_stride;
++        dst_uv = dst_y + (size_t)dst_y_stride * (size_t)p->configured_h;
++        dst_uv_stride = dst_y_stride;
++    }
++
++    if (!p->logged_layout) {
++        p->logged_layout = true;
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                     "layout n=%{public}u p0(off=%{public}llu r=%{public}u c=%{public}u) p1(off=%{public}llu r=%{public}u c=%{public}u) p2(off=%{public}llu) cfg(%{public}dx%{public}d s=%{public}d) -> yS=%{public}u uvS=%{public}u swapUV=%{public}d",
++                     planes.planeCount,
++                     (unsigned long long)planes.planes[0].offset, planes.planes[0].rowStride, planes.planes[0].columnStride,
++                     (unsigned long long)planes.planes[1].offset, planes.planes[1].rowStride, planes.planes[1].columnStride,
++                     (unsigned long long)(planes.planeCount >= 3 ? planes.planes[2].offset : 0),
++                     cfg.width, cfg.height, cfg.stride,
++                     dst_y_stride, dst_uv_stride, swap_uv ? 1 : 0);
++    }
++
++    enum AVPixelFormat pixfmt = imgfmt2pixfmt(mpi->imgfmt);
++    if (pixfmt == AV_PIX_FMT_YUV420P10) {
++        pack_yuv420p10_to_p010(mpi, swap_uv, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
++    } else if (pixfmt == AV_PIX_FMT_P010) {
++        copy_semiplanar(mpi, 2, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
++    } else if (pixfmt == AV_PIX_FMT_YUV420P) {
++        pack_yuv420p_to_nv12(mpi, swap_uv, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
++    } else if (pixfmt == AV_PIX_FMT_NV12) {
++        copy_semiplanar(mpi, 1, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
++    }
++    int64_t t2 = mp_time_ns() / 1000;
++
++    OH_NativeBuffer_Unmap(nbuf);
++    int64_t t3 = mp_time_ns() / 1000;
++
++    p->pending_buf = nwbuf;
++    p->total_req_us += (t1 - t0);
++    p->total_copy_us += (t2 - t1);
++    p->total_unmap_us += (t3 - t2);
++    if (p->frame_count == 0) {
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                     "first-frame req=%{public}lldus copy=%{public}lldus unmap=%{public}lldus",
++                     (long long)(t1 - t0), (long long)(t2 - t1), (long long)(t3 - t2));
++    }
++    return VO_TRUE;
++}
++
++static void flip_page(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->native_window || !p->pending_buf)
++        return;
++
++    int64_t t0 = mp_time_ns() / 1000;
++    Region region = { .rects = NULL, .rectNumber = 0 };
++    int32_t ret = OH_NativeWindow_NativeWindowFlushBuffer(p->native_window, p->pending_buf, -1, region);
++    int64_t t1 = mp_time_ns() / 1000;
++    p->pending_buf = NULL;
++
++    if (ret != 0) {
++        OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "vo-ohos-direct",
++                     "FlushBuffer failed ret=%{public}d", ret);
++        return;
++    }
++
++    p->total_flush_us += (t1 - t0);
++    p->frame_count++;
++    if (p->frame_count % 180 == 0) {
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "vo-ohos-direct",
++                     "perf frames=%{public}llu avg_req=%{public}lldus avg_copy=%{public}lldus avg_unmap=%{public}lldus avg_flush=%{public}lldus",
++                     (unsigned long long)p->frame_count,
++                     (long long)(p->total_req_us / 180),
++                     (long long)(p->total_copy_us / 180),
++                     (long long)(p->total_unmap_us / 180),
++                     (long long)(p->total_flush_us / 180));
++        p->total_req_us = 0;
++        p->total_copy_us = 0;
++        p->total_unmap_us = 0;
++        p->total_flush_us = 0;
++    }
++}
++
++static int control(struct vo *vo, uint32_t request, void *data)
++{
++    struct priv *p = vo->priv;
++    switch (request) {
++    case VOCTRL_UPDATE_RENDER_OPTS: {
++        reopen_window_if_wid_changed(vo);
++        bool crop = vo->opts && vo->opts->panscan > 0.01f;
++        if (crop != p->last_crop_mode)
++            apply_scaling_mode(vo);
++        return VO_TRUE;
++    }
++    case VOCTRL_CHECK_EVENTS:
++        return VO_TRUE;
++    }
++    return VO_NOTIMPL;
++}
++
++static void uninit(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    abort_pending_buffer(p);
++    if (p->native_window) {
++        OH_NativeWindow_DestroyNativeWindow(p->native_window);
++        p->native_window = NULL;
++    }
++}
++
++const struct vo_driver video_out_ohos_direct = {
++    .description = "HarmonyOS direct OHNativeWindow NV12/P010 output (zero GPU)",
++    .name = "ohos-direct",
++    .caps = VO_CAP_FILM_GRAIN,
++    .preinit = preinit,
++    .query_format = query_format,
++    .reconfig = reconfig,
++    .control = control,
++    .draw_frame = draw_frame,
++    .flip_page = flip_page,
++    .uninit = uninit,
++    .priv_size = sizeof(struct priv),
++};

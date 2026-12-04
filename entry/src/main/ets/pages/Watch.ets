@@ -8,6 +8,7 @@ import { http } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { PiPWindow, uiMaterial, window } from '@kit.ArkUI';
+import { displaySync } from '@kit.ArkGraphics2D';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
 import { hilog } from '../utils/AppHilog';
@@ -275,6 +276,8 @@ function toSabrVideoSpec(fmt: StreamVideoFormat): SabrVideoSpec {
   return {
     itag: fmt.itag,
     height: fmt.height > 0 ? fmt.height : nominalHeightOfQuality(fmt.quality),
+    fps: fmt.fps > 0 ? fmt.fps : 0,
+    hdr: fmt.hdr === true,
     container: fmt.container || 'mp4',
     codec: fmt.codec || '',
     lastModified: fmt.lastModified || '',
@@ -759,6 +762,11 @@ export struct WatchPage {
   private pipSequence: number = 0;
   private artworkUrl: string = '';
   private mediaArtwork?: image.PixelMap;
+  // LTPO 可变帧率协同（无 on('frame') 回调，零 JS 每帧开销）。
+  private frameRateSync?: displaySync.DisplaySync;
+  private frameRateRangeKey: string = '';
+  // 原生 SABR 出画且页内播放器已暂停后，休眠隐藏 WebView 渲染进程以回收 ~13% CPU。
+  private webRenderInactive: boolean = false;
 
   aboutToAppear(): void {
     const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -783,13 +791,15 @@ export struct WatchPage {
     if (this.params?.kids) {
       this.origin = 'https://www.youtube-nocookie.com';
     }
-    const bridge: ProbeWebViewBridge = {
-      post: (url: string, jsonBody: string): Promise<string> => this.postViaMainWebView(url, jsonBody, 'dlPost'),
-      fetchUrl: (url: string): Promise<string> => this.fetchViaMainWebView(url, 'dlFetch'),
-      evalJs: (js: string): Promise<string> => this.evalInMainWebView(js),
-      evalKick: (js: string): Promise<void> => this.kickInMainWebView(js)
-    };
-    runDirectLinkProbeOnce(this.params?.id ?? '', bridge);
+    if (AppStorage.get<boolean>('enableDirectLinkProbe') === true) {
+      const bridge: ProbeWebViewBridge = {
+        post: (url: string, jsonBody: string): Promise<string> => this.postViaMainWebView(url, jsonBody, 'dlPost'),
+        fetchUrl: (url: string): Promise<string> => this.fetchViaMainWebView(url, 'dlFetch'),
+        evalJs: (js: string): Promise<string> => this.evalInMainWebView(js),
+        evalKick: (js: string): Promise<void> => this.kickInMainWebView(js)
+      };
+      runDirectLinkProbeOnce(this.params?.id ?? '', bridge);
+    }
   }
 
   private activatePlaybackContext(): void {
@@ -924,6 +934,7 @@ export struct WatchPage {
     clearTimeout(this.controlsTimer);
     clearTimeout(this.playerTapTimer);
     this.stopStatsPolling();
+    this.stopDisplaySync();
     this.storyboard?.clear();
     this.storyboard = undefined;
     this.seekThumbnail = undefined;
@@ -2497,6 +2508,7 @@ export struct WatchPage {
   private backgroundChanged(): void {
     this.foregroundHandoffAt = 0;
     if (this.inBackground) {
+      this.stopDisplaySync();
       this.saveCheckpoint(true);
     }
     if (!this.inBackground) {
@@ -2560,9 +2572,37 @@ export struct WatchPage {
     if (!this.nativeSurfaceId || !source) {
       return false;
     }
+    const hostContext = this.getUIContext().getHostContext();
+    const shaderCacheDir = hostContext?.cacheDir ? `${hostContext.cacheDir}/mpv-shader-cache` : undefined;
+    let skipLoopFilter = false;
+    let preferDirectVo = false;
+    let srAllowed = true;
+    let audioDelaySec: number | undefined = undefined;
+    if (this.sabrSession) {
+      const h = this.sabrSession.getVideoHeight();
+      const isHdr = this.sabrSession.isVideoHdr();
+      skipLoopFilter = h >= 1440 || this.sabrSession.getVideoFps() >= 50;
+      const codec = this.sabrSession.getVideoCodec();
+      const isSoftDecode = codec.length > 0 &&
+        !isCodecHwSupported(codec, this.sabrHwAvc, this.sabrHwVp9, this.sabrHwAv1);
+      // 分档路由（Mate 70 Pro+ 实测结论）：
+      // - ≤1080p SDR 软解（NV12 仅 3.1MB/帧）：走 vo=ohos-direct 零 GPU 直出，且原生兼容华为 VPE 细节增强超分；
+      // - ≥1440p 或 HDR（如 4K60 P010）：走 vo=gpu-next（Vulkan 10-bit HEBC 压缩 + 100% HWC 1600nit 直通，
+      //   免去 25MB/帧 CPU 打包开销与线性 4K P010 旋转导致的 RenderService GPU 回退）。
+      preferDirectVo = isSoftDecode && !isHdr && h > 0 && h <= 1080;
+      srAllowed = !isHdr && (h === 0 || (h >= 512 && h <= 1080)) && (!isSoftDecode || preferDirectVo);
+      const lead = this.sabrSession.getWebmVideoLeadSec();
+      if (lead > 0.05) {
+        audioDelaySec = -lead;
+      }
+    } else if (!this.params?.localPath) {
+      const parsed = parseQualityChoice(this.activeQualityPreference());
+      skipLoopFilter = nominalHeightOfQuality(parsed.quality) >= 1440 || parsed.fps >= 50;
+    }
     const native = new MpvControlPlayer(source, this.nativeSurfaceId, this.requestedAutoplay && !this.standby,
       this.relayTimelineBase, this.requestedStart, this.nativeSurfaceWidth, this.nativeSurfaceHeight,
-      this.backgroundPlayback, startPaused, this.params?.localPath ? undefined : this.audioRelayUrl);
+      this.backgroundPlayback, startPaused, this.params?.localPath ? undefined : this.audioRelayUrl,
+      shaderCacheDir, skipLoopFilter, preferDirectVo, srAllowed, audioDelaySec);
     hilog.info(0x0, 'PlayerRelay', 'Starting libmpv directly at %{public}d ms, source starts at %{public}d ms%{public}s',
       Math.round(this.requestedStart * 1000), Math.round(this.relayTimelineBase * 1000),
       startPaused ? ' (early paused start)' : '');
@@ -2837,7 +2877,29 @@ export struct WatchPage {
     return true;
   }
 
+  private setWebRenderActive(active: boolean): void {
+    if (this.params?.localPath) {
+      return;
+    }
+    const wantInactive = !active;
+    if (this.webRenderInactive === wantInactive) {
+      return;
+    }
+    this.webRenderInactive = wantInactive;
+    try {
+      if (wantInactive) {
+        this.controller.onInactive();
+      } else {
+        this.controller.onActive();
+      }
+    } catch (_) {
+      this.webRenderInactive = false;
+    }
+  }
+
   private closeRelay(): void {
+    this.stopDisplaySync();
+    this.setWebRenderActive(true);
     this.nativeVisible = false;
     this.nativeEarlyStarted = false;
     this.sourceIdled = false;
@@ -3414,7 +3476,12 @@ export struct WatchPage {
       if (generation !== this.generation) {
         return;
       }
-      const sample = decodePlayer(await this.controller.runJavaScript(READ_PLAYER));
+      const skipWebPoll = this.usesNativePlayback() && this.nativeVisible && !!this.sabrSession &&
+        this.sourceIdled && this.duration > 0 && this.sabrVideoFormats.length > 0;
+      if (skipWebPoll && !this.subtitleBusy) {
+        this.setWebRenderActive(false);
+      }
+      const sample = skipWebPoll ? undefined : decodePlayer(await this.controller.runJavaScript(READ_PLAYER));
       if (generation !== this.generation) {
         return;
       }
@@ -3510,6 +3577,7 @@ export struct WatchPage {
           if (native.isPlaying()) {
             this.saveCheckpoint();
           }
+          this.syncDisplayFrameRate();
         } else if (this.unskippableAdBlocksStartup(sample, attempt)) {
           // 不可跳贴片卡住启动：提前走静默重载，不等到 21s 零分片超时。
           hilog.warn(0x0, TAG, 'Unskippable pre-roll ad; early silent reload');
@@ -3934,7 +4002,82 @@ export struct WatchPage {
       Math.floor(minutes / 60).toString() + ':' + (minutes % 60).toString().padStart(2, '0') + ':' + remainder;
   }
 
+  private stopDisplaySync(): void {
+    if (this.frameRateRangeKey.length === 0) {
+      return;
+    }
+    this.frameRateRangeKey = '';
+    try {
+      this.frameRateSync?.stop();
+    } catch (_) {
+      // Ignore DisplaySync teardown errors on unsupported devices.
+    }
+  }
+
+  private syncDisplayFrameRate(): void {
+    // 仅在全屏（或沉浸短视频）、原生播放已出画、正在播放、无控件/菜单/统计/评论覆盖、
+    // 非后台非小窗非画中画时申报 LTPO 期望帧率区间，退出上述条件立即恢复系统自适应高刷。
+    const native = this.nativeMpv();
+    const immerse = this.fullscreen || (this.initialVideo.shorts && this.shortsImmersive);
+    const active = !!native?.isActive() && this.nativeVisible && this.isPlaying && !this.isPaused &&
+      immerse && !this.videoControlsVisible && !this.menu && !this.commentsOpen &&
+      !this.minimized && !this.standby && !this.inBackground && !this.systemPip && !this.statsVisible;
+    if (!active || !native) {
+      this.stopDisplaySync();
+      return;
+    }
+    const fps = native.fps();
+    if (!Number.isFinite(fps) || fps <= 0) {
+      return;
+    }
+    let minFps = 30;
+    let expectedFps = 60;
+    let maxFps = 60;
+    if (fps <= 26) {
+      minFps = 24;
+      expectedFps = 48;
+      maxFps = 60;
+    } else if (fps <= 32) {
+      minFps = 30;
+      expectedFps = 30;
+      maxFps = 60;
+    } else if (fps <= 62) {
+      // 遵循 @performance/no-high-loaded-frame-rate-range：min < max，避免 LTPO 60/90/120Hz 跳变。
+      minFps = 45;
+      expectedFps = 60;
+      maxFps = 60;
+    } else {
+      minFps = 60;
+      expectedFps = 90;
+      maxFps = 120;
+    }
+    const key = `${minFps}:${expectedFps}:${maxFps}`;
+    if (key === this.frameRateRangeKey) {
+      return;
+    }
+    try {
+      if (!this.frameRateSync) {
+        this.frameRateSync = displaySync.create();
+      }
+      const sync = this.frameRateSync;
+      const wasStopped = this.frameRateRangeKey.length === 0;
+      const range: ExpectedFrameRateRange = { min: minFps, expected: expectedFps, max: maxFps };
+      this.getUIContext().runScopedTask(() => {
+        sync.setExpectedFrameRateRange(range);
+        if (wasStopped) {
+          sync.start();
+        }
+      });
+      this.frameRateRangeKey = key;
+      hilog.info(0x0, 'PlayerRelay', 'DisplaySync LTPO range=%{public}s (videoFps=%{public}d)',
+        key, Math.round(fps));
+    } catch (_) {
+      this.frameRateRangeKey = '';
+    }
+  }
+
   private showVideoControls(): void {
+    this.stopDisplaySync();
     if (!this.videoControlsVisible) {
       this.getUIContext().animateTo({ duration: 150 }, () => { this.videoControlsVisible = true; });
     }
@@ -3953,6 +4096,7 @@ export struct WatchPage {
         if (!this.statsVisible) {
           this.stopStatsPolling();
         }
+        setTimeout(() => this.syncDisplayFrameRate(), 220);
       }
     }, VIDEO_CONTROLS_TIMEOUT);
   }
@@ -4179,6 +4323,9 @@ export struct WatchPage {
     clearTimeout(this.controlsTimer);
     this.videoControlsVisible = false;
     this.menu = '';
+    if (!entered) {
+      this.stopDisplaySync();
+    }
     if (entered) {
       // 全屏下简介/评论标签页不可见，收起评论避免后台空轮询。
       if (this.commentsOpen) {
@@ -4463,7 +4610,10 @@ export struct WatchPage {
           })
           .width('100%').height('100%').backgroundColor(BACKGROUND)
           .opacity(this.usesNativePlayback() ? 0 : 1)
-          .visibility(this.showsPauseCover() && !this.usesNativePlayback() ? Visibility.Hidden : Visibility.Visible)
+          // 原生 SABR 播放出画后隐藏底层 Web，移除与 XComponent 视频层重叠的 RosenWeb SurfaceNode，
+          // 减少 Render Service HWC 硬件直通合成干扰（同时保持 Web 实例存活供 JS/切换视频使用）。
+          .visibility((this.showsPauseCover() && !this.usesNativePlayback()) ||
+            (this.usesNativePlayback() && this.nativeVisible && !!this.sabrSession) ? Visibility.Hidden : Visibility.Visible)
           .accessibilityLevel(this.usesNativePlayback() ? 'no-hide-descendants' : 'auto')
           .hitTestBehavior(this.usesNativePlayback() ? HitTestMode.None : HitTestMode.Default)
           .parallelGesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined })
@@ -4762,6 +4912,7 @@ export struct WatchPage {
    * runJavaScript 不会等待 Promise：先发起 fetch 把结果写入 window 变量，再轮询读取。
    */
   private async fetchViaMainWebView(url: string, token: string = 'cueFetchResult'): Promise<string> {
+    this.setWebRenderActive(true);
     const kick = `(window.${token}='',fetch(${JSON.stringify(url)},{credentials:'include'})`
       + `.then(r=>r.text().then(t=>{window.${token}=r.ok?t:'APP_HTTP_'+r.status;}))`
       + `.catch(e=>{window.${token}='APP_ERR_'+(e&&e.message?e.message:e);}),'kicked')`;
@@ -4807,6 +4958,7 @@ export struct WatchPage {
    * 页面可能正在导航：失败时等待后重试。
    */
   private async postViaMainWebView(url: string, jsonBody: string, token: string = 'postResult'): Promise<string> {
+    this.setWebRenderActive(true);
     const kick = `(window.${token}='',fetch(${JSON.stringify(url)}`
       + `,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
       + `body:${JSON.stringify(jsonBody)}})`
@@ -4829,6 +4981,7 @@ export struct WatchPage {
 
   /** 主 WebView 页面内求值 JS 表达式，返回字符串结果（仅 youtube 同源时可用）。 */
   private async evalInMainWebView(js: string): Promise<string> {
+    this.setWebRenderActive(true);
     if (!this.canFetchViaMainWebView()) {
       throw new Error('webview not on youtube origin');
     }
@@ -4848,6 +5001,7 @@ export struct WatchPage {
 
   /** 主 WebView 页面内 fire-and-forget 提交 JS（runJavaScript，不取回结果）。 */
   private async kickInMainWebView(js: string): Promise<void> {
+    this.setWebRenderActive(true);
     if (!this.canFetchViaMainWebView()) {
       throw new Error('webview not on youtube origin');
     }
@@ -4860,6 +5014,7 @@ export struct WatchPage {
     if (!this.subtitlesEnabled || !this.canFetchViaMainWebView()) {
       return;
     }
+    this.setWebRenderActive(true);
     this.installTimedTextHook().catch(() => {});
     const js = `(function(){try{var p=document.getElementById('movie_player');if(!p)return;`
       + `p.loadModule('captions');`

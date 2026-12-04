@@ -175,6 +175,12 @@ export interface NativeMpvPlayerModule {
   command: (playerId: string, args: string[]) => void;
   registerDirectStream: (specJson: string) => string;
   registerHlsStream: (specJson: string) => string;
+  registerPushStream: (suffix?: string) => string;
+  pushStreamData: (urlOrId: string, data: ArrayBuffer, byteOffset?: number, byteLength?: number) => boolean;
+  flushPushStreamWebm: (urlOrId: string, flushOutOfOrder: boolean) => number;
+  finishPushStream: (urlOrId: string) => void;
+  startNativeUmpRound: (specJson: string, body: ArrayBuffer, onEvent: (ev: NativeUmpEvent) => void) => number;
+  cancelNativeUmpRound: (handle: number) => void;
   unregisterStream: (urlOrId: string) => void;
   updateStreamProxy: (proxyJson: string) => void;
   abortAllStreams: () => void;
@@ -184,6 +190,32 @@ export interface NativeMpvPlayerModule {
     retryCount: number;
     lastHttpStatus: number;
   };
+}
+
+export interface NativeUmpEvent {
+  kind: number; // 1=VideoMeta, 2=Segment, 3=Done
+  isVideo?: boolean;
+  isInit?: boolean;
+  seq?: number;
+  startMs?: number;
+  durMs?: number;
+  byteLength?: number;
+  data?: ArrayBuffer;
+  httpCode?: number;
+  totalBytes?: number;
+  mediaBytes?: number;
+  nHdr?: number;
+  nMed?: number;
+  nEnd?: number;
+  pendingCount?: number;
+  backoffMs?: number;
+  targetAudioAheadMs?: number;
+  targetVideoAheadMs?: number;
+  endOfTrack?: boolean;
+  aborted?: boolean;
+  redirect?: string;
+  errorType?: string;
+  errorCode?: number;
 }
 
 declare const nativeModule: NativeMpvPlayerModule;

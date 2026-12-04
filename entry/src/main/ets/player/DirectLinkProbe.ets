@@ -35,9 +35,21 @@ import { buffer } from '@kit.ArkTS';
 import { hilog } from '../utils/AppHilog';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ProxyHttp } from '../network/ProxyHttp';
+import { HttpProxyOptions } from '../network/HttpProxyOptions';
 import { PotTokenProvider } from './PotTokenProvider';
 import { buildYoutubeCookie } from './SubtitleTracks';
 import { FragmentPlaylist } from './FragmentPlaylist';
+import {
+  cancelNativeUmpRound,
+  finishPushStream,
+  flushPushStreamWebm,
+  NativeUmpEvent,
+  pushStreamData,
+  registerPushStream,
+  startNativeUmpRound,
+  unregisterStream,
+  updateStreamProxy
+} from '@yourpipe/libmpv-napi';
 
 const TAG = 'DirectLink';
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
@@ -1398,6 +1410,273 @@ interface UmpHttpPostResult {
   data: Uint8Array; // 空 = 失败/空响应。
 }
 
+interface UmpStreamPostResult {
+  httpCode: number;
+  totalBytes: number;
+}
+
+/**
+ * 增量 UMP 流式解析器：在 requestInStream 的 dataReceive 回调中逐块消费前缀 varint 帧，
+ * 每完成一个 MEDIA_END（part 22）即刻回调 onSegment，避免整轮 60~130MB 全部落完才吐流。
+ */
+class UmpStreamParser {
+  private buf: Uint8Array = new Uint8Array(65536);
+  private head: number = 0;
+  private tail: number = 0;
+  private peekLen: number = 0;
+  private partsCount: number = 0;
+  private readonly tag: string;
+  private readonly store: SabrUmpStore;
+  private readonly onSegment: () => void;
+  nHdr: number = 0;
+  nMed: number = 0;
+  nEnd: number = 0;
+  mediaBytes: number = 0;
+  totalBytes: number = 0;
+
+  constructor(tag: string, store: SabrUmpStore, onSegment: () => void) {
+    this.tag = tag;
+    this.store = store;
+    this.onSegment = onSegment;
+    this.store.pending.clear();
+    this.store.backoffMs = 0;
+    this.store.targetVideoAheadMs = 0;
+    this.store.targetAudioAheadMs = 0;
+    this.store.errorType = '';
+    this.store.errorCode = -1;
+    this.store.redirect = '';
+  }
+
+  private peekPrefixVarint(offset: number): number {
+    if (offset >= this.tail) {
+      this.peekLen = 0;
+      return -1;
+    }
+    const first = this.buf[offset];
+    const size = first < 128 ? 1 : first < 192 ? 2 : first < 224 ? 3 : first < 240 ? 4 : 5;
+    if (offset + size > this.tail) {
+      this.peekLen = 0;
+      return -1;
+    }
+    let result = 0;
+    let shift = 0;
+    if (size === 5) {
+      shift = 3;
+    } else {
+      shift = 8 - size;
+      result = first & ((1 << shift) - 1);
+    }
+    for (let k = 1; k < size; k++) {
+      const b = this.buf[offset + k];
+      if (shift < 26) {
+        result = result | (b << shift);
+      } else {
+        result = result + b * Math.pow(2, shift);
+      }
+      shift += 8;
+    }
+    this.peekLen = size;
+    return result;
+  }
+
+  push(incoming: Uint8Array): void {
+    const addLen = incoming.length;
+    if (addLen === 0) {
+      return;
+    }
+    this.totalBytes += addLen;
+    if (this.head === this.tail) {
+      this.head = 0;
+      this.tail = 0;
+    }
+    const avail = this.tail - this.head;
+    if (this.tail + addLen > this.buf.length) {
+      if (avail + addLen <= this.buf.length) {
+        if (avail > 0) {
+          this.buf.copyWithin(0, this.head, this.tail);
+        }
+        this.head = 0;
+        this.tail = avail;
+      } else {
+        let cap = this.buf.length;
+        while (cap < avail + addLen) {
+          cap *= 2;
+        }
+        const grown = new Uint8Array(cap);
+        if (avail > 0) {
+          grown.set(this.buf.subarray(this.head, this.tail), 0);
+        }
+        this.buf = grown;
+        this.head = 0;
+        this.tail = avail;
+      }
+    }
+    this.buf.set(incoming, this.tail);
+    this.tail += addLen;
+
+    while (this.head < this.tail && this.partsCount < 500000) {
+      const pt = this.peekPrefixVarint(this.head);
+      if (pt < 0) {
+        break;
+      }
+      const ptLen = this.peekLen;
+      const sz = this.peekPrefixVarint(this.head + ptLen);
+      if (sz < 0) {
+        break;
+      }
+      const szLen = this.peekLen;
+      const payloadStart = this.head + ptLen + szLen;
+      if (payloadStart + sz > this.tail) {
+        break;
+      }
+      this.partsCount++;
+      const payload = this.buf.subarray(payloadStart, payloadStart + sz);
+      this.head = payloadStart + sz;
+      this.handlePart(pt, payload);
+    }
+    if (this.head === this.tail) {
+      this.head = 0;
+      this.tail = 0;
+    }
+  }
+
+  private handlePart(pt: number, payload: Uint8Array): void {
+    if (pt === 20) {
+      this.nHdr++;
+      const seg: SabrUmpSeg = {
+        headerId: pbFindVarintField(payload, 1),
+        itag: pbFindVarintField(payload, 3),
+        isInit: pbFindVarintField(payload, 8) === 1,
+        seq: pbFindVarintField(payload, 9),
+        startMs: pbFindVarintField(payload, 11),
+        durMs: pbFindVarintField(payload, 12),
+        chunks: [],
+        total: 0
+      };
+      if (seg.headerId >= 0 && (seg.itag === this.store.video.itag || seg.itag === this.store.audio.itag)) {
+        this.store.pending.set(seg.headerId, seg);
+      }
+    } else if (pt === 21) {
+      this.nMed++;
+      this.mediaBytes += payload.length;
+      const p2: number[] = [0];
+      const hid = pbReadStdVarint(payload, p2);
+      const seg = this.store.pending.get(hid);
+      if (seg !== undefined) {
+        const mediaLen = payload.length - p2[0];
+        if (mediaLen > 0) {
+          const copy = new Uint8Array(mediaLen);
+          copy.set(payload.subarray(p2[0]));
+          seg.chunks.push(copy);
+          seg.total += mediaLen;
+        }
+      }
+    } else if (pt === 22) {
+      this.nEnd++;
+      const p2: number[] = [0];
+      const hid = pbReadStdVarint(payload, p2);
+      const seg = this.store.pending.get(hid);
+      if (seg !== undefined) {
+        this.store.pending.delete(hid);
+        sabrStoreSegment(this.store, seg);
+        this.onSegment();
+      }
+    } else if (pt === 35) {
+      this.store.targetAudioAheadMs = pbFindVarintField(payload, 1);
+      this.store.targetVideoAheadMs = pbFindVarintField(payload, 2);
+      this.store.backoffMs = pbFindVarintField(payload, 4);
+      hilog.info(0x0, TAG,
+        '[%{public}s] NEXT_REQUEST_POLICY backoff=%{public}dms targetAhead a=%{public}dms v=%{public}dms',
+        this.tag, this.store.backoffMs, this.store.targetAudioAheadMs, this.store.targetVideoAheadMs);
+    } else if (pt === 43) {
+      const urlBytes = pbFindBytesField(payload, 1);
+      if (urlBytes) {
+        this.store.redirect = umpBytesToAscii(urlBytes);
+      }
+    } else if (pt === 44) {
+      const typeBytes = pbFindBytesField(payload, 1);
+      if (typeBytes) {
+        this.store.errorType = umpBytesToAscii(typeBytes);
+      }
+      const errBytes = pbFindBytesField(payload, 3);
+      if (errBytes) {
+        this.store.errorCode = pbFindVarintField(errBytes, 1);
+      }
+    } else if (pt === 62) {
+      this.store.endOfTrack = true;
+    }
+  }
+
+  logSummary(): void {
+    hilog.info(0x0, TAG,
+      '[%{public}s] stream acc hdr=%{public}d med=%{public}d end=%{public}d mediaBytes=%{public}d pending=%{public}d eot=%{public}s err=%{public}s',
+      this.tag, this.nHdr, this.nMed, this.nEnd, this.mediaBytes, this.store.pending.size,
+      `${this.store.endOfTrack}`, this.store.errorType);
+    if (this.store.redirect.length > 0) {
+      logChunked(`[${this.tag}] acc redirect`, this.store.redirect);
+    }
+  }
+}
+
+/** 流式 UMP POST：边收 dataReceive 边喂给 UmpStreamParser，不缓存整个 60~130MB 响应体。 */
+async function umpHttpPostStream(tag: string, url: string, bodyB64: string, wvUa: string,
+  parser: UmpStreamParser, onClient?: (client?: http.HttpRequest) => void): Promise<UmpStreamPostResult> {
+  const client = http.createHttp();
+  onClient?.(client);
+  try {
+    const bodyBuf = buffer.from(bodyB64, 'base64');
+    const bodyAb = new ArrayBuffer(bodyBuf.length);
+    const bodyView = new Uint8Array(bodyAb);
+    for (let bi = 0; bi < bodyBuf.length; bi++) {
+      bodyView[bi] = bodyBuf[bi];
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/x-protobuf',
+      'Accept': 'application/vnd.yt-ump',
+      'User-Agent': wvUa,
+      'Origin': 'https://www.youtube.com',
+      'Referer': 'https://www.youtube.com/'
+    };
+    const options: http.HttpRequestOptions = {
+      method: http.RequestMethod.POST,
+      header: headers,
+      connectTimeout: 8000,
+      readTimeout: 45000,
+      extraData: bodyAb
+    };
+    ProxyHttp.applyProxyToOptions(options, url);
+    client.on('dataReceive', (chunk: ArrayBuffer) => {
+      if (chunk.byteLength > 0) {
+        parser.push(new Uint8Array(chunk));
+      }
+    });
+    const started = Date.now();
+    hilog.info(0x0, TAG, '[%{public}s] natv stream POST start len=%{public}d url=%{public}s',
+      tag, bodyBuf.length, url.slice(0, 110));
+    const responseCode = await client.requestInStream(url, options);
+    const elapsed = Date.now() - started;
+    hilog.info(0x0, TAG, '[%{public}s] natv stream POST http=%{public}d ms=%{public}d bodyLen=%{public}d',
+      tag, responseCode, elapsed, parser.totalBytes);
+    parser.logSummary();
+    return { httpCode: responseCode, totalBytes: parser.totalBytes };
+  } catch (error) {
+    const err = error as BusinessError;
+    hilog.warn(0x0, TAG, '[%{public}s] natv stream POST failed: code=%{public}d msg=%{public}s',
+      tag, err.code, err.message ?? '');
+    return { httpCode: 0, totalBytes: parser.totalBytes };
+  } finally {
+    onClient?.(undefined);
+    try {
+      client.off('dataReceive');
+    } catch (_) {
+    }
+    try {
+      client.destroy();
+    } catch (_) {
+    }
+  }
+}
+
 /**
  * 原生 UMP POST（绕开页内 CORS 预检）：b64 body → x-protobuf 头 POST → 原始响应字节。
  * 显式拷贝到全新 ArrayBuffer：run 17 里 Buffer.buffer.slice 的产物在 >1KB body
@@ -2537,6 +2816,8 @@ export function sabrDecodeSeed(b64: string): Uint8Array | undefined {
 export interface SabrVideoSpec {
   itag: number;
   height: number;
+  fps?: number;
+  hdr?: boolean;
   container: string;
   codec: string;
   lastModified: string;
@@ -2552,7 +2833,9 @@ export class SabrStreamSession {
   private readonly wvUa: string;
   private readonly videoItag: number;
   private readonly videoHeight: number;
+  private readonly videoFps: number;
   private readonly videoCodec: string;
+  private readonly videoHdr: boolean;
   private readonly isWebm: boolean;
   private readonly durationMs: number;
   private readonly cacheDir?: string;
@@ -2569,11 +2852,26 @@ export class SabrStreamSession {
   private publishedVideoAts: Set<number> = new Set<number>();
   private publishedAudioAts: Set<number> = new Set<number>();
   private publishedWebmSeqs: Set<number> = new Set<number>();
+  private bufferedWebmFrags: Map<number, SabrUmpFrag> = new Map<number, SabrUmpFrag>();
+  private nextWebmSeq: number = -1;
+  private webmVideoLeadSec: number = 0;
   private publishedVideoEnd: number = 0;
   private started: boolean = false;
+  private closed: boolean = false;
+  private relayReady: boolean = false;
+  private roundInFlight: boolean = false;
   private pumping: boolean = false;
   private broken: boolean = false;
   private failedRounds: number = 0;
+  private activeClient?: http.HttpRequest;
+  private activeNativeRoundHandle: number = 0;
+  private nativeWebmPushUrl: string = '';
+  private nativeWebmInitLen: number = 0;
+  private nativeWebmFragCount: number = 0;
+  private nativeWebmFirstStartMs: number = -1;
+  private nativeWebmSeqs: Set<number> = new Set<number>();
+  private nativeUmpDisabled: boolean = false;
+  private publishChain: Promise<void> = Promise.resolve();
   // 服务器 NextRequestPolicy 退避：在此时刻前不发下一轮请求。
   private nextRequestAt: number = 0;
 
@@ -2590,7 +2888,9 @@ export class SabrStreamSession {
     this.wvUa = wvUa.length > 0 ? wvUa : DESKTOP_UA;
     this.videoItag = videoSpec ? videoSpec.itag : videoItag;
     this.videoHeight = videoSpec && videoSpec.height > 0 ? videoSpec.height : 1080;
+    this.videoFps = videoSpec?.fps && videoSpec.fps > 0 ? videoSpec.fps : 0;
     this.videoCodec = videoSpec?.codec || '';
+    this.videoHdr = videoSpec?.hdr === true;
     this.isWebm = videoSpec?.container === 'webm';
     this.videoEntry = pbBuildFormatId(this.videoItag, videoSpec?.lastModified, videoSpec?.xtags);
     this.durationMs = Math.max(0, Math.round(durationMs));
@@ -2598,31 +2898,94 @@ export class SabrStreamSession {
     // rn 偏移避开页内自己的请求序列（页内逐次 +1）与探针的 +20 段。
     this.rnBase = 20 + Math.floor(Math.random() * 4000);
     this.store = newSabrStore(140, this.videoItag);
+    if (this.isWebm) {
+      try {
+        const pushUrl = registerPushStream('video.webm');
+        if (pushUrl.startsWith('ypstream://')) {
+          this.nativeWebmPushUrl = pushUrl;
+        }
+      } catch (_) {
+        this.nativeWebmPushUrl = '';
+      }
+    }
     hilog.info(0x0, TAG,
-      '[SABR] session seed=%{public}d itags a=140 v=%{public}d(%{public}s/%{public}s/%{public}dp) rnBase=%{public}d dur=%{public}dms',
+      '[SABR] session seed=%{public}d itags a=140 v=%{public}d(%{public}s/%{public}s/%{public}dp) rnBase=%{public}d dur=%{public}dms nativeWebm=%{public}s',
       this.seed.length, this.videoItag, this.isWebm ? 'webm' : 'mp4', this.videoCodec || 'auto',
-      this.videoHeight, this.rnBase, this.durationMs);
+      this.videoHeight, this.rnBase, this.durationMs, this.nativeWebmPushUrl ? 'ypstream' : 'http');
   }
 
   isBroken(): boolean {
     return this.broken;
   }
 
-  /** 首轮请求 → 双轨解析 → live init mux（或 WebM 双轨分流）→ 打开中继并发布首包。 */
+  getVideoHeight(): number {
+    return this.videoHeight;
+  }
+
+  getVideoFps(): number {
+    return this.videoFps;
+  }
+
+  getVideoCodec(): string {
+    return this.videoCodec;
+  }
+
+  isVideoHdr(): boolean {
+    return this.videoHdr;
+  }
+
+  getWebmVideoLeadSec(): number {
+    return this.webmVideoLeadSec;
+  }
+
+  /** 首轮流式请求：收到首批可读分片即刻开中继起播，余下分片在后台边下边喂。 */
   async start(startSeconds: number): Promise<boolean> {
     if (this.started) {
       return this.relay !== undefined;
     }
     this.started = true;
     const startMs = Math.max(0, Math.round(startSeconds * 1000));
-    if (!await this.runRound(startMs)) {
-      this.broken = true;
-      return false;
-    }
-    if (this.store.video.init.length === 0 || this.store.audio.init.length === 0 ||
-      this.store.video.frags.length === 0 || this.store.audio.frags.length === 0) {
-      hilog.warn(0x0, TAG, '[SABR] start incomplete vFrag=%{public}d aFrag=%{public}d',
-        this.store.video.frags.length, this.store.audio.frags.length);
+    let notifyReady: (() => void) | undefined = undefined;
+    let readyResolved = false;
+    const firstReady = new Promise<void>((resolve: () => void) => {
+      notifyReady = resolve;
+    });
+    const resolveReady = (): void => {
+      if (!readyResolved) {
+        readyResolved = true;
+        notifyReady?.();
+      }
+    };
+    const hasVideoInit = (): boolean => this.nativeWebmInitLen > 0 || this.store.video.init.length > 0;
+    const videoFragCount = (): number => this.nativeWebmFragCount + this.store.video.frags.length;
+    const hasInitialWindow = (): boolean => {
+      if (!hasVideoInit() || this.store.audio.init.length === 0 ||
+        this.store.audio.frags.length === 0) {
+        return false;
+      }
+      // WebM 音频单片 10s 会立即放行 mpv，至少等 2 片视频（~10s）或结束标记再放行，避免起播即饿死；
+      // fMP4 单片 ~5s 即足够 earlyStartNativePlayback 预热。
+      const minVideoFrags = this.isWebm && !this.store.endOfTrack ? 2 : 1;
+      return videoFragCount() >= minVideoFrags;
+    };
+
+    // 后台流式跑首轮：收到首批可播分片立即唤醒 start()，其余分片持续在后台推流。
+    this.runRoundStreaming(startMs, () => {
+      if (hasInitialWindow()) {
+        resolveReady();
+      }
+    }).then(() => {
+      resolveReady();
+    }).catch(() => {
+      resolveReady();
+    });
+
+    await firstReady;
+    if (this.closed || this.broken ||
+      !hasVideoInit() || this.store.audio.init.length === 0 ||
+      videoFragCount() === 0 || this.store.audio.frags.length === 0) {
+      hilog.warn(0x0, TAG, '[SABR] start incomplete vFrag=%{public}d aFrag=%{public}d broken=%{public}s',
+        videoFragCount(), this.store.audio.frags.length, `${this.broken}`);
       this.broken = true;
       return false;
     }
@@ -2631,6 +2994,20 @@ export class SabrStreamSession {
       this.store.audio.frags = [];
       logMp4Track('SABR-A', audio);
       const audioInit = sabrBuildAudioOnlyInit(audio);
+      const firstAudioAt = audio.parts[0].at;
+      const useNativeWebm = this.nativeWebmPushUrl.length > 0 && this.nativeWebmInitLen > 0;
+      let firstVideoStartMs = useNativeWebm ? this.nativeWebmFirstStartMs : -1;
+      if (!useNativeWebm) {
+        for (let i = 0; i < this.store.video.frags.length; i++) {
+          const sMs = this.store.video.frags[i].startMs;
+          if (firstVideoStartMs < 0 || sMs < firstVideoStartMs) {
+            firstVideoStartMs = sMs;
+          }
+        }
+      }
+      if (firstVideoStartMs >= 0) {
+        this.webmVideoLeadSec = Math.max(0, firstVideoStartMs / 1000 - firstAudioAt);
+      }
       const relay = new FragmentPlaylist(this.cacheDir);
       let audioUrl = '';
       try {
@@ -2642,16 +3019,32 @@ export class SabrStreamSession {
         this.broken = true;
         return false;
       }
-      relay.setInit(audioInit, audio.parts[0].at);
-      const webmUrl = relay.setWebmInit(this.store.video.init);
+      if (this.closed) {
+        relay.close();
+        return false;
+      }
+      relay.setInit(audioInit, firstAudioAt);
+      let webmUrl = '';
+      if (useNativeWebm) {
+        webmUrl = this.nativeWebmPushUrl;
+        flushPushStreamWebm(this.nativeWebmPushUrl, !this.roundInFlight);
+      } else {
+        if (this.nativeWebmPushUrl.length > 0) {
+          unregisterStream(this.nativeWebmPushUrl);
+          this.nativeWebmPushUrl = '';
+        }
+        webmUrl = relay.setWebmInit(this.store.video.init);
+      }
       this.relay = relay;
       this.relayUrl = webmUrl;
       this.audioRelayUrl = audioUrl;
-      hilog.info(0x0, TAG, '[SABR] webm relay=%{public}s audio=%{public}s vInit=%{public}d aInit=%{public}d',
-        webmUrl, audioUrl, this.store.video.init.length, audioInit.length);
-      this.publishWebmFrags();
+      this.relayReady = true;
+      hilog.info(0x0, TAG,
+        '[SABR] webm relay=%{public}s audio=%{public}s vInit=%{public}d aInit=%{public}d lead=%{public}ss inFlight=%{public}s nativeDirect=%{public}s',
+        webmUrl, audioUrl, useNativeWebm ? this.nativeWebmInitLen : this.store.video.init.length,
+        audioInit.length, this.webmVideoLeadSec.toFixed(2), `${this.roundInFlight}`, `${useNativeWebm}`);
       const freshAudio = this.takeFreshParts(audio.parts, this.publishedAudioAts);
-      await this.publishParts([], freshAudio, true, this.store.endOfTrack);
+      await this.enqueuePublish(!this.roundInFlight, [], freshAudio);
       return true;
     }
     const video = mp4ReadTrack(sabrTrackBytes(this.store.video), 1, true, true);
@@ -2672,119 +3065,229 @@ export class SabrStreamSession {
       this.broken = true;
       return false;
     }
+    if (this.closed) {
+      relay.close();
+      return false;
+    }
     relay.setInit(initBytes, video.parts[0].at);
     this.relay = relay;
     this.relayUrl = url;
     this.audioRelayUrl = '';
-    hilog.info(0x0, TAG, '[SABR] relay=%{public}s init=%{public}d timelineStart=%{public}s',
-      url, initBytes.length, video.parts[0].at.toFixed(2));
+    this.relayReady = true;
+    hilog.info(0x0, TAG, '[SABR] relay=%{public}s init=%{public}d timelineStart=%{public}s inFlight=%{public}s',
+      url, initBytes.length, video.parts[0].at.toFixed(2), `${this.roundInFlight}`);
     const freshVideo = this.takeFreshParts(video.parts, this.publishedVideoAts);
     const freshAudio = this.takeFreshParts(audio.parts, this.publishedAudioAts);
-    await this.publishParts(freshVideo, freshAudio, this.store.endOfTrack, this.store.endOfTrack);
+    await this.enqueuePublish(!this.roundInFlight, freshVideo, freshAudio);
     return true;
   }
 
-  /** 将 WebM 视频分片按序推入中继并更新 publishedVideoEnd。 */
-  private publishWebmFrags(): number {
+  /** 将 WebM 视频分片严格按 seq 顺序推入中继并更新 publishedVideoEnd。 */
+  private publishWebmFrags(flushOutOfOrder: boolean): number {
     const relay = this.relay;
-    if (relay === undefined || this.store.video.frags.length === 0) {
+    if (relay === undefined) {
       return 0;
     }
-    const frags = this.store.video.frags.slice();
-    this.store.video.frags = [];
-    frags.sort((left: SabrUmpFrag, right: SabrUmpFrag) => left.seq - right.seq);
+    if (this.store.video.frags.length > 0) {
+      const incoming = this.store.video.frags.slice();
+      this.store.video.frags = [];
+      for (let i = 0; i < incoming.length; i++) {
+        const frag = incoming[i];
+        if (!this.publishedWebmSeqs.has(frag.seq) && !this.bufferedWebmFrags.has(frag.seq)) {
+          this.bufferedWebmFrags.set(frag.seq, frag);
+        }
+      }
+    }
+    if (this.bufferedWebmFrags.size === 0) {
+      return 0;
+    }
+    if (this.nextWebmSeq < 0) {
+      let minSeq = Number.MAX_SAFE_INTEGER;
+      this.bufferedWebmFrags.forEach((_val: SabrUmpFrag, seq: number) => {
+        if (seq < minSeq) {
+          minSeq = seq;
+        }
+      });
+      if (minSeq < Number.MAX_SAFE_INTEGER) {
+        this.nextWebmSeq = minSeq;
+      }
+    }
     let pushed = 0;
-    for (let i = 0; i < frags.length; i++) {
-      const frag = frags[i];
-      if (this.publishedWebmSeqs.has(frag.seq)) {
+    while (this.bufferedWebmFrags.has(this.nextWebmSeq)) {
+      const frag = this.bufferedWebmFrags.get(this.nextWebmSeq);
+      this.bufferedWebmFrags.delete(this.nextWebmSeq);
+      this.nextWebmSeq++;
+      if (frag === undefined || this.publishedWebmSeqs.has(frag.seq) || this.nativeWebmSeqs.has(frag.seq)) {
         continue;
       }
       this.publishedWebmSeqs.add(frag.seq);
-      relay.appendWebmChunk(frag.bytes);
+      if (this.nativeWebmPushUrl.length > 0) {
+        pushStreamData(this.nativeWebmPushUrl, frag.bytes.buffer as ArrayBuffer, frag.bytes.byteOffset, frag.bytes.byteLength);
+      } else {
+        relay.appendWebmChunk(frag.bytes);
+      }
       pushed++;
       const endSec = (frag.startMs + frag.durMs) / 1000;
       if (endSec > this.publishedVideoEnd) {
         this.publishedVideoEnd = endSec;
       }
     }
+    if (flushOutOfOrder && this.bufferedWebmFrags.size > 0) {
+      const rem: SabrUmpFrag[] = [];
+      this.bufferedWebmFrags.forEach((frag: SabrUmpFrag) => {
+        rem.push(frag);
+      });
+      this.bufferedWebmFrags.clear();
+      rem.sort((left: SabrUmpFrag, right: SabrUmpFrag) => left.seq - right.seq);
+      for (let i = 0; i < rem.length; i++) {
+        const frag = rem[i];
+        if (this.publishedWebmSeqs.has(frag.seq) || this.nativeWebmSeqs.has(frag.seq)) {
+          continue;
+        }
+        this.publishedWebmSeqs.add(frag.seq);
+        if (this.nativeWebmPushUrl.length > 0) {
+          pushStreamData(this.nativeWebmPushUrl, frag.bytes.buffer as ArrayBuffer, frag.bytes.byteOffset, frag.bytes.byteLength);
+        } else {
+          relay.appendWebmChunk(frag.bytes);
+        }
+        pushed++;
+        const endSec = (frag.startMs + frag.durMs) / 1000;
+        if (endSec > this.publishedVideoEnd) {
+          this.publishedVideoEnd = endSec;
+        }
+        if (frag.seq + 1 > this.nextWebmSeq) {
+          this.nextWebmSeq = frag.seq + 1;
+        }
+      }
+    }
     return pushed;
   }
 
-  /** 补流：缓冲前沿不足时续打轮次（ptm=已收视频末尾 ms）并发布新增分片；遵循服务器退避。 */
+  /** 串行化增量推流，避免流式 dataReceive 回调并发写入 FragmentPlaylist。 */
+  private enqueuePublish(roundEnded: boolean, preParsedVideo?: Mp4Part[], preParsedAudio?: Mp4Part[]): Promise<void> {
+    this.publishChain = this.publishChain.then(async () => {
+      if (this.closed || this.broken || !this.relayReady || this.relay === undefined) {
+        return;
+      }
+      if (this.isWebm) {
+        this.publishWebmFrags(roundEnded);
+        const moreAudio = this.parseTrackParts(false);
+        let audioParts: Mp4Part[] = [];
+        if (preParsedAudio && preParsedAudio.length > 0) {
+          for (let i = 0; i < preParsedAudio.length; i++) {
+            audioParts.push(preParsedAudio[i]);
+          }
+        }
+        for (let i = 0; i < moreAudio.length; i++) {
+          audioParts.push(moreAudio[i]);
+        }
+        if (audioParts.length > 0) {
+          await this.publishParts([], audioParts, true, this.store.endOfTrack && roundEnded);
+        }
+      } else {
+        const moreVideo = this.parseTrackParts(true);
+        const moreAudio = this.parseTrackParts(false);
+        let videoParts: Mp4Part[] = [];
+        let audioParts: Mp4Part[] = [];
+        if (preParsedVideo && preParsedVideo.length > 0) {
+          for (let i = 0; i < preParsedVideo.length; i++) {
+            videoParts.push(preParsedVideo[i]);
+          }
+        }
+        for (let i = 0; i < moreVideo.length; i++) {
+          videoParts.push(moreVideo[i]);
+        }
+        if (preParsedAudio && preParsedAudio.length > 0) {
+          for (let i = 0; i < preParsedAudio.length; i++) {
+            audioParts.push(preParsedAudio[i]);
+          }
+        }
+        for (let i = 0; i < moreAudio.length; i++) {
+          audioParts.push(moreAudio[i]);
+        }
+        if (videoParts.length > 0 || audioParts.length > 0) {
+          await this.publishParts(videoParts, audioParts, false, this.store.endOfTrack && roundEnded);
+        }
+      }
+      if (roundEnded) {
+        await this.finalizeIfEnded();
+      }
+    }).catch((error: BusinessError) => {
+      hilog.warn(0x0, TAG, '[SABR] publishChain error: %{public}s', error.message ?? `${error}`);
+    });
+    return this.publishChain;
+  }
+
+  private async finalizeIfEnded(): Promise<void> {
+    const relay = this.relay;
+    if (this.closed || this.broken || relay === undefined || relay.isFinished()) {
+      return;
+    }
+    if (this.store.endOfTrack) {
+      if (this.pendingVideo.length > 0 || this.pendingAudio.length > 0) {
+        await this.publishParts([], [], true, true);
+      }
+      if (this.pendingVideo.length === 0 && this.pendingAudio.length === 0 && !relay.isFinished()) {
+        if (this.nativeWebmPushUrl.length > 0) {
+          flushPushStreamWebm(this.nativeWebmPushUrl, true);
+          finishPushStream(this.nativeWebmPushUrl);
+        }
+        relay.finish();
+        hilog.info(0x0, TAG, '[SABR] END_OF_TRACK relay finished published=%{public}d',
+          relay.publishedCount());
+      }
+      return;
+    }
+    if (this.durationMs > 0 && this.store.video.lastEndMs > 0 &&
+      this.store.video.lastEndMs >= this.durationMs - 800) {
+      hilog.info(0x0, TAG, '[SABR] media reached video end lastEnd=%{public}dms duration=%{public}dms',
+        this.store.video.lastEndMs, this.durationMs);
+      if (this.pendingVideo.length > 0 || this.pendingAudio.length > 0) {
+        await this.publishParts([], [], true, true);
+      }
+      if (this.pendingVideo.length === 0 && this.pendingAudio.length === 0 && !relay.isFinished()) {
+        if (this.nativeWebmPushUrl.length > 0) {
+          flushPushStreamWebm(this.nativeWebmPushUrl, true);
+          finishPushStream(this.nativeWebmPushUrl);
+        }
+        relay.finish();
+        hilog.info(0x0, TAG, '[SABR] near-end relay finished published=%{public}d', relay.publishedCount());
+      }
+    }
+  }
+
+  /** 补流：目标预加载窗口提升至 45s（上限 60s），边下边喂；首轮尚未收尾时避免重叠发请求。 */
   async pump(currentSeconds: number): Promise<void> {
-    if (this.broken || this.pumping || this.relay === undefined) {
+    if (this.broken || this.closed || this.pumping || this.roundInFlight || this.relay === undefined) {
       return;
     }
     this.pumping = true;
     try {
+      const effectiveCurrent = this.isWebm ? currentSeconds + this.webmVideoLeadSec : currentSeconds;
       if (Date.now() < this.nextRequestAt) {
-        await this.flushStarvedTail(currentSeconds); // 退避期：饥饿时先把残余尾包发出去。
+        await this.flushStarvedTail(effectiveCurrent); // 退避期：饥饿时先把残余尾包发出去。
         return; // 服务器要求退避中。
       }
-      // 服务器给了目标预读则采用（夹在 6~15s），否则默认 15s。
-      const aheadSec = this.store.targetVideoAheadMs > 0
-        ? Math.min(15, Math.max(6, this.store.targetVideoAheadMs / 1000))
-        : 15;
+      // 提高预加载水位到 45s（夹在 45~60s），避免高码率 4K60/HDR 单轮 50~130MB 下载期间耗尽缓冲。
+      const serverAheadSec = this.store.targetVideoAheadMs > 0 ? this.store.targetVideoAheadMs / 1000 : 45;
+      const aheadSec = Math.min(60, Math.max(45, serverAheadSec));
       let guard = 0;
-      while (!this.broken && this.relay !== undefined && !this.store.endOfTrack && !this.relay.isFinished() &&
-        this.publishedVideoEnd - currentSeconds < aheadSec && guard < 3) {
+      while (!this.broken && !this.closed && this.relay !== undefined &&
+        !this.store.endOfTrack && !this.relay.isFinished() &&
+        this.publishedVideoEnd - effectiveCurrent < aheadSec && guard < 3) {
         guard++;
-        const ok = await this.runRound(this.store.video.lastEndMs);
-        if (!ok) {
+        const prevEndMs = this.store.video.lastEndMs;
+        const ok = await this.runRoundStreaming(this.store.video.lastEndMs);
+        await this.publishChain;
+        if (!ok || Date.now() < this.nextRequestAt) {
           break;
         }
-        if (Date.now() < this.nextRequestAt) {
-          break; // 本轮响应带退避：等下个 pump 周期。
-        }
-        if (this.isWebm) {
-          const pushedV = this.publishWebmFrags();
-          const freshAudio = this.parseTrackParts(false);
-          if (freshAudio.length > 0) {
-            await this.publishParts([], freshAudio, true, this.store.endOfTrack);
-          }
-          if (pushedV === 0 && freshAudio.length === 0 && !this.store.endOfTrack) {
-            break;
-          }
-        } else {
-          const freshVideo = this.parseTrackParts(true);
-          const freshAudio = this.parseTrackParts(false);
-          await this.publishParts(freshVideo, freshAudio, false, this.store.endOfTrack);
-          if (freshVideo.length === 0 && freshAudio.length === 0 && !this.store.endOfTrack) {
-            break; // 本轮无新增：等下个 pump 周期。
-          }
+        if (this.store.video.lastEndMs <= prevEndMs && !this.store.endOfTrack) {
+          break; // 本轮无新增：等下个 pump 周期。
         }
       }
-      const relay = this.relay;
-      if (relay === undefined || this.broken) {
-        return;
-      }
-      if (this.store.endOfTrack && !relay.isFinished()) {
-        // END_OF_TRACK：先收尾残余尾包再关闭中继。
-        if (this.pendingVideo.length > 0 || this.pendingAudio.length > 0) {
-          await this.publishParts([], [], true, true);
-        }
-        if (this.pendingVideo.length === 0 && this.pendingAudio.length === 0 && !relay.isFinished()) {
-          relay.finish();
-          hilog.info(0x0, TAG, '[SABR] END_OF_TRACK relay finished published=%{public}d',
-            relay.publishedCount());
-        }
-        return;
-      }
-      if (!this.store.endOfTrack && this.durationMs > 0 && this.store.video.lastEndMs > 0 &&
-        this.store.video.lastEndMs >= this.durationMs - 800 && !relay.isFinished()) {
-        // 媒体已到视频总长（服务器不再回 END_OF_TRACK 的收尾场景）：按完成处理。
-        hilog.info(0x0, TAG, '[SABR] media reached video end lastEnd=%{public}dms duration=%{public}dms',
-          this.store.video.lastEndMs, this.durationMs);
-        if (this.pendingVideo.length > 0 || this.pendingAudio.length > 0) {
-          await this.publishParts([], [], true, true);
-        }
-        if (this.pendingVideo.length === 0 && this.pendingAudio.length === 0 && !relay.isFinished()) {
-          relay.finish();
-          hilog.info(0x0, TAG, '[SABR] near-end relay finished published=%{public}d', relay.publishedCount());
-        }
-        return;
-      }
-      await this.flushStarvedTail(currentSeconds);
+      await this.finalizeIfEnded();
+      await this.flushStarvedTail(effectiveCurrent);
     } finally {
       this.pumping = false;
     }
@@ -2793,7 +3296,7 @@ export class SabrStreamSession {
   /** 饥饿（缓冲前沿 <3s）时提前发布分组残余尾包；end=false 不关闭中继。 */
   private async flushStarvedTail(currentSeconds: number): Promise<void> {
     const relay = this.relay;
-    if (this.broken || relay === undefined || this.store.endOfTrack || relay.isFinished() ||
+    if (this.broken || this.closed || relay === undefined || this.store.endOfTrack || relay.isFinished() ||
       this.publishedVideoEnd - currentSeconds >= 3) {
       return;
     }
@@ -2806,70 +3309,317 @@ export class SabrStreamSession {
   }
 
   close(): void {
+    this.closed = true;
+    this.relayReady = false;
+    if (this.activeNativeRoundHandle > 0) {
+      const h = this.activeNativeRoundHandle;
+      this.activeNativeRoundHandle = 0;
+      try {
+        cancelNativeUmpRound(h);
+      } catch (_) {
+      }
+    }
+    if (this.nativeWebmPushUrl.length > 0) {
+      const pushUrl = this.nativeWebmPushUrl;
+      this.nativeWebmPushUrl = '';
+      try {
+        unregisterStream(pushUrl);
+      } catch (_) {
+      }
+    }
+    const client = this.activeClient;
+    this.activeClient = undefined;
+    if (client !== undefined) {
+      try {
+        client.off('dataReceive');
+      } catch (_) {
+      }
+      try {
+        client.destroy();
+      } catch (_) {
+      }
+    }
     const relay = this.relay;
     this.relay = undefined;
     this.relayUrl = '';
     this.audioRelayUrl = '';
+    this.bufferedWebmFrags.clear();
     relay?.close();
   }
 
-  /** 单轮外科手术请求：清理 WebView 侧 ClientAbrState 的编码/分辨率/轨道限制，重填 cas/audio/video。 */
-  private async runRound(ptmMs: number): Promise<boolean> {
-    if (this.broken) {
+  /** 将应用代理快照同步到 C++ NativeHttpTransport；遇到 librcp_c 暂不支持的代理形态返回 false 以平滑回退 JS。 */
+  private syncNativeProxyForUrl(targetUrl: string): boolean {
+    if (this.nativeUmpDisabled) {
       return false;
     }
+    try {
+      const snap = HttpProxyOptions.getSnapshot();
+      HttpProxyOptions.assertAvailable(targetUrl, snap, false);
+      if (!HttpProxyOptions.isActive(snap) || HttpProxyOptions.shouldBypass(targetUrl, snap)) {
+        updateStreamProxy({
+          kind: 'none',
+          host: '',
+          port: 0,
+          exclusions: HttpProxyOptions.defaultExclusions()
+        });
+        return true;
+      }
+      if (snap.kind === 'http') {
+        const bridgePort = snap.socks5LocalPort ?? 0;
+        if (snap.username.length > 0 && bridgePort <= 0) {
+          return false;
+        }
+        updateStreamProxy({
+          kind: 'http',
+          host: snap.host.trim(),
+          port: snap.port,
+          username: snap.username,
+          password: snap.password,
+          bridgePort,
+          exclusions: snap.exclusionList
+        });
+        return true;
+      }
+      if (snap.kind === 'socks5') {
+        const bridgePort = snap.socks5LocalPort ?? 0;
+        if (bridgePort <= 0) {
+          return false;
+        }
+        updateStreamProxy({
+          kind: 'socks5',
+          host: snap.host.trim(),
+          port: snap.port,
+          username: snap.username,
+          password: snap.password,
+          bridgePort,
+          exclusions: snap.exclusionList
+        });
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** 在 C++ librcp_c 后台线程执行整轮 UMP POST + 解析（WebM 视频全程零进 JS 堆、直喂 ypstream://）。 */
+  private runRoundNativeCpp(tag: string, targetUrl: string, bodyAb: ArrayBuffer,
+    onEarlyCheck?: () => void): Promise<UmpStreamPostResult | undefined> {
+    this.store.pending.clear();
+    this.store.backoffMs = 0;
+    this.store.targetVideoAheadMs = 0;
+    this.store.targetAudioAheadMs = 0;
+    this.store.errorType = '';
+    this.store.errorCode = -1;
+    this.store.redirect = '';
+
+    return new Promise<UmpStreamPostResult | undefined>((resolve: (v: UmpStreamPostResult | undefined) => void) => {
+      let settled = false;
+      const finish = (res: UmpStreamPostResult | undefined): void => {
+        if (!settled) {
+          settled = true;
+          this.activeNativeRoundHandle = 0;
+          resolve(res);
+        }
+      };
+      try {
+        const handle = startNativeUmpRound({
+          tag,
+          url: targetUrl,
+          userAgent: this.wvUa,
+          videoItag: this.videoItag,
+          audioItag: 140,
+          isWebm: this.isWebm,
+          webmPushUrl: this.isWebm ? this.nativeWebmPushUrl : '',
+          connectTimeoutMs: 8000,
+          readTimeoutMs: 45000
+        }, bodyAb, (ev: NativeUmpEvent) => {
+          if (ev.kind === 1) {
+            // WebM 视频 init/fragment 已直接写入 C++ PushStreamSource（零字节进 JS 堆）。
+            if (this.closed) {
+              return;
+            }
+            if (ev.isInit) {
+              this.nativeWebmInitLen = Math.max(this.nativeWebmInitLen, ev.byteLength ?? 0);
+            } else {
+              const seq = ev.seq ?? -1;
+              const startMs = ev.startMs ?? -1;
+              const durMs = ev.durMs ?? 0;
+              if (seq >= 0 && !this.nativeWebmSeqs.has(seq)) {
+                this.nativeWebmSeqs.add(seq);
+                this.nativeWebmFragCount++;
+              }
+              if (startMs >= 0 && (this.nativeWebmFirstStartMs < 0 || startMs < this.nativeWebmFirstStartMs)) {
+                this.nativeWebmFirstStartMs = startMs;
+              }
+              const endMs = startMs >= 0 ? startMs + Math.max(0, durMs) : 0;
+              if (endMs > this.store.video.lastEndMs) {
+                this.store.video.lastEndMs = endMs;
+              }
+              if (endMs / 1000 > this.publishedVideoEnd) {
+                this.publishedVideoEnd = endMs / 1000;
+              }
+              if (this.relayReady && this.nativeWebmPushUrl.length > 0) {
+                flushPushStreamWebm(this.nativeWebmPushUrl, false);
+              }
+            }
+            onEarlyCheck?.();
+            return;
+          }
+          if (ev.kind === 2) {
+            // 已在 C++ 拼装完成的单段音频或 fMP4 视频。
+            if (this.closed || !ev.data) {
+              return;
+            }
+            const chunk = new Uint8Array(ev.data);
+            const seg: SabrUmpSeg = {
+              headerId: 0,
+              itag: ev.isVideo ? this.videoItag : 140,
+              isInit: ev.isInit === true,
+              seq: ev.seq ?? -1,
+              startMs: ev.startMs ?? -1,
+              durMs: ev.durMs ?? -1,
+              chunks: [chunk],
+              total: chunk.byteLength
+            };
+            sabrStoreSegment(this.store, seg);
+            onEarlyCheck?.();
+            if (this.relayReady) {
+              this.enqueuePublish(false);
+            }
+            return;
+          }
+          // kind === 3: Done
+          if ((ev.backoffMs ?? 0) > 0) {
+            this.store.backoffMs = ev.backoffMs ?? 0;
+          }
+          if ((ev.targetAudioAheadMs ?? 0) > 0) {
+            this.store.targetAudioAheadMs = ev.targetAudioAheadMs ?? 0;
+          }
+          if ((ev.targetVideoAheadMs ?? 0) > 0) {
+            this.store.targetVideoAheadMs = ev.targetVideoAheadMs ?? 0;
+          }
+          if (ev.endOfTrack) {
+            this.store.endOfTrack = true;
+          }
+          if (ev.redirect && ev.redirect.length > 0) {
+            this.store.redirect = ev.redirect;
+          }
+          if (ev.errorType && ev.errorType.length > 0) {
+            this.store.errorType = ev.errorType;
+            this.store.errorCode = ev.errorCode ?? -1;
+          }
+          if (!this.closed && this.relayReady && this.nativeWebmPushUrl.length > 0) {
+            flushPushStreamWebm(this.nativeWebmPushUrl, true);
+          }
+          finish({ httpCode: ev.httpCode ?? 0, totalBytes: ev.totalBytes ?? 0 });
+        });
+        if (handle <= 0) {
+          finish(undefined);
+          return;
+        }
+        this.activeNativeRoundHandle = handle;
+      } catch (_) {
+        finish(undefined);
+      }
+    });
+  }
+
+  /** 单轮流式外科手术请求：清理 WebView 侧 ClientAbrState 的编码/分辨率/轨道限制，边收边推流。 */
+  private async runRoundStreaming(ptmMs: number, onEarlyCheck?: () => void): Promise<boolean> {
+    if (this.broken || this.closed) {
+      return false;
+    }
+    this.roundInFlight = true;
     this.rounds++;
     this.rnBumps++;
     const tag = 'SABR-R' + this.rounds;
-    // 清理 WebView 残留限制：16=last_manual_selected_resolution, 18/19=viewport, 20=bitrate_cap,
-    // 21=sticky_resolution, 28=player_time_ms, 38=media_capabilities(WebView 屏蔽了 VP9/AV1),
-    // 40=enabled_track_types_bitfield(若抓到纯音频 seed=1 会导致 sabr.no_video_selected),
-    // 58=prefer_vp9, 59=av1_quality_threshold。
-    const casOut: number[] = pbStripTopFields(this.casTemplate, [16, 18, 19, 20, 21, 28, 38, 40, 58, 59]);
-    pbAppendVarintField(casOut, 16, this.videoHeight);
-    pbAppendVarintField(casOut, 21, this.videoHeight);
-    pbAppendVarintField(casOut, 28, ptmMs);
-    pbAppendVarintField(casOut, 40, 0);
-    if (this.videoCodec === 'vp9' || this.isWebm) {
-      pbAppendVarintField(casOut, 58, 1);
-    }
-    pbAppendVarintField(casOut, 59, 4320);
-    const casN = new Uint8Array(casOut);
-    // 剥 [1 cas,2 selected,3 buffered,4 ptm,6 last-segment,16/17/18 preferred,21/22/23 未知,1000 clip 状态]，
-    // 保留 5 ustreamer config / 19 streamer_context，再以我们的 cas/audio/video 重填。
-    const out: number[] = pbStripTopFields(this.seed, [1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 23, 1000]);
-    pbAppendBytesField(out, 1, casN);
-    pbAppendBytesField(out, 16, this.audioEntry);
-    pbAppendBytesField(out, 17, this.videoEntry);
-    const result = await umpHttpPostRaw(tag, nextUmpUrl(this.pageUmpUrl, this.rnBase + this.rnBumps),
-      u8ToB64(new Uint8Array(out)), this.wvUa);
-    if (result.data.length === 0) {
-      this.failedRounds++;
-      hilog.warn(0x0, TAG, '[%{public}s] empty response http=%{public}d failed=%{public}d',
-        tag, result.httpCode, this.failedRounds);
-      if (this.failedRounds >= 3) {
-        this.broken = true;
+    try {
+      // 清理 WebView 残留限制：16=last_manual_selected_resolution, 18/19=viewport, 20=bitrate_cap,
+      // 21=sticky_resolution, 28=player_time_ms, 38=media_capabilities(WebView 屏蔽了 VP9/AV1),
+      // 40=enabled_track_types_bitfield(若抓到纯音频 seed=1 会导致 sabr.no_video_selected),
+      // 58=prefer_vp9, 59=av1_quality_threshold。
+      const casOut: number[] = pbStripTopFields(this.casTemplate, [16, 18, 19, 20, 21, 28, 38, 40, 58, 59]);
+      pbAppendVarintField(casOut, 16, this.videoHeight);
+      pbAppendVarintField(casOut, 21, this.videoHeight);
+      pbAppendVarintField(casOut, 28, ptmMs);
+      pbAppendVarintField(casOut, 40, 0);
+      if (this.videoCodec === 'vp9' || this.isWebm) {
+        pbAppendVarintField(casOut, 58, 1);
       }
-      return false;
+      pbAppendVarintField(casOut, 59, 4320);
+      const casN = new Uint8Array(casOut);
+      // 剥 [1 cas,2 selected,3 buffered,4 ptm,6 last-segment,16/17/18 preferred,21/22/23 未知,1000 clip 状态]，
+      // 保留 5 ustreamer config / 19 streamer_context，再以我们的 cas/audio/video 重填。
+      const out: number[] = pbStripTopFields(this.seed, [1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 23, 1000]);
+      pbAppendBytesField(out, 1, casN);
+      pbAppendBytesField(out, 16, this.audioEntry);
+      pbAppendBytesField(out, 17, this.videoEntry);
+      const roundUrl = nextUmpUrl(this.pageUmpUrl, this.rnBase + this.rnBumps);
+      const bodyBytes = new Uint8Array(out);
+      let result: UmpStreamPostResult | undefined = undefined;
+
+      if (this.syncNativeProxyForUrl(roundUrl)) {
+        const bodyAb = new ArrayBuffer(bodyBytes.length);
+        new Uint8Array(bodyAb).set(bodyBytes);
+        result = await this.runRoundNativeCpp(tag, roundUrl, bodyAb, onEarlyCheck);
+        // 首轮若因特殊网络/代理环境导致 C++ librcp_c 零字节失败，无缝切回 JS http 模块重试一次。
+        if (!this.closed && (result === undefined || (this.rounds === 1 && result.httpCode === 0 && result.totalBytes === 0))) {
+          hilog.warn(0x0, TAG, '[%{public}s] native C++ UMP unavailable/empty, falling back to JS stream', tag);
+          this.nativeUmpDisabled = true;
+          result = undefined;
+        }
+      }
+      if (result === undefined && !this.closed) {
+        const parser = new UmpStreamParser(tag, this.store, () => {
+          if (this.closed) {
+            return;
+          }
+          onEarlyCheck?.();
+          if (this.relayReady) {
+            this.enqueuePublish(false);
+          }
+        });
+        result = await umpHttpPostStream(tag, roundUrl, u8ToB64(bodyBytes), this.wvUa, parser,
+          (client?: http.HttpRequest) => {
+            this.activeClient = client;
+          });
+      }
+      if (this.closed || result === undefined) {
+        return false;
+      }
+      if (result.totalBytes === 0) {
+        this.failedRounds++;
+        hilog.warn(0x0, TAG, '[%{public}s] empty stream response http=%{public}d failed=%{public}d',
+          tag, result.httpCode, this.failedRounds);
+        if (this.failedRounds >= 3) {
+          this.broken = true;
+        }
+        return false;
+      }
+      this.failedRounds = 0;
+      if (this.store.backoffMs > 0) {
+        // 空媒体 + 退避指示：按服务器节奏等待（上限 10s），不算失败。
+        this.nextRequestAt = Date.now() + Math.min(this.store.backoffMs, 10000);
+      }
+      if (this.store.errorType.length > 0) {
+        hilog.warn(0x0, TAG, '[%{public}s] SABR_ERROR type=%{public}s code=%{public}d, session broken',
+          tag, this.store.errorType, this.store.errorCode);
+        this.broken = true;
+        return false;
+      }
+      if (this.store.redirect.length > 0) {
+        logChunked(`[${tag}] SABR_REDIRECT unsupported, session broken`, this.store.redirect);
+        this.broken = true;
+        return false;
+      }
+      if (this.relayReady) {
+        this.enqueuePublish(true);
+      }
+      return true;
+    } finally {
+      this.roundInFlight = false;
     }
-    this.failedRounds = 0;
-    umpAccumulate(tag, result.data, this.store);
-    if (this.store.backoffMs > 0) {
-      // 空媒体 + 退避指示：按服务器节奏等待（上限 10s），不算失败。
-      this.nextRequestAt = Date.now() + Math.min(this.store.backoffMs, 10000);
-    }
-    if (this.store.errorType.length > 0) {
-      hilog.warn(0x0, TAG, '[%{public}s] SABR_ERROR type=%{public}s code=%{public}d, session broken',
-        tag, this.store.errorType, this.store.errorCode);
-      this.broken = true;
-      return false;
-    }
-    if (this.store.redirect.length > 0) {
-      logChunked(`[${tag}] SABR_REDIRECT unsupported, session broken`, this.store.redirect);
-      this.broken = true;
-      return false;
-    }
-    return true;
   }
 
   /** 解析一条轨当前未处理的分片（init+frags），按 tfdt 去重后返回新增 part。 */

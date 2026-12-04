@@ -1,0 +1,20 @@
+diff --git a/src/vulkan/swapchain.c b/src/vulkan/swapchain.c
+index fa38e9c..0e5b395 100644
+--- a/src/vulkan/swapchain.c
++++ b/src/vulkan/swapchain.c
+@@ -626,7 +626,15 @@ static bool update_swapchain_info(struct priv *p, VkSwapchainCreateInfoKHR *info
+     // the swapchain usage flags with the format usage flags
+     VkImageUsageFlags req_flags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++#ifdef __OHOS__
++    // On Huawei Maleoon GPUs, requesting VK_IMAGE_USAGE_STORAGE_BIT disables
++    // HEBC hardware lossless framebuffer compression (which supports both
++    // RGBA8 SDR and R10G10B10A2 10-bit HDR swapchains). Omit STORAGE_BIT so
++    // the swapchain stays HEBC-compressed all the way to HWC.
++    VkImageUsageFlags opt_flags = 0;
++#else
+     VkImageUsageFlags opt_flags = VK_IMAGE_USAGE_STORAGE_BIT;
++#endif
+ 
+     info->imageUsage = caps.supportedUsageFlags & (req_flags | opt_flags);
+     VkFormatProperties fmtprop = {0};

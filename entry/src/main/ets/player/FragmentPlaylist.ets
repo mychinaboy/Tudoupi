@@ -3,6 +3,12 @@ import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '../utils/AppHilog';
+import {
+  finishPushStream,
+  pushStreamData,
+  registerPushStream,
+  unregisterStream
+} from '@yourpipe/libmpv-napi';
 
 interface PlaylistItem {
   sequence: number;
@@ -32,7 +38,9 @@ export class FragmentPlaylist {
   private keepTimeline: boolean = false;
   private inMemoryStart: number = 0;
   private webmInit?: Uint8Array;
+  private webmPushUrl: string = '';
   private webmChunks: Uint8Array[] = [];
+  private webmDelivered: boolean = false;
   private webmSubscribers = new Map<socket.TCPSocketConnection, Promise<void>>();
   private webmEnded: boolean = false;
 
@@ -64,6 +72,20 @@ export class FragmentPlaylist {
   }
 
   setWebmInit(bytes: Uint8Array): string {
+    // 优先走 C++ ypstream:// 内存直推通道，彻底省去 127.0.0.1 回环 Socket 与 HTTP chunked 切片拷贝。
+    try {
+      const pushUrl = registerPushStream('video.webm');
+      if (pushUrl.startsWith('ypstream://') &&
+        pushStreamData(pushUrl, bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)) {
+        this.webmPushUrl = pushUrl;
+        return pushUrl;
+      }
+      if (pushUrl.length > 0) {
+        unregisterStream(pushUrl);
+      }
+    } catch (_) {
+      // 回退本地 HTTP 回环中继（例如 x86_64 模拟器 stub）。
+    }
     this.webmInit = bytes;
     return this.base + 'video.webm';
   }
@@ -72,9 +94,19 @@ export class FragmentPlaylist {
     if (this.closed || this.webmEnded || bytes.byteLength === 0) {
       return;
     }
-    this.webmChunks.push(bytes);
+    if (this.webmPushUrl.length > 0) {
+      pushStreamData(this.webmPushUrl, bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+      return;
+    }
+    if (!this.webmDelivered) {
+      this.webmChunks.push(bytes);
+    }
     this.webmSubscribers.forEach((chain, connection) => {
-      const next = chain.then(() => this.writeWebmChunk(connection, bytes)).catch(() => {
+      const next = chain.then(() => this.writeWebmChunk(connection, bytes)).catch((error: BusinessError) => {
+        if (!this.closed) {
+          hilog.warn(0x0, 'PlayerRelay', 'WebM relay write failed: code=%{public}d msg=%{public}s',
+            error?.code ?? -1, error?.message ?? `${error}`);
+        }
         this.webmSubscribers.delete(connection);
         this.connections.delete(connection);
         connection.close().catch(() => {});
@@ -154,6 +186,9 @@ export class FragmentPlaylist {
     }
     if (!this.closed && !this.webmEnded) {
       this.webmEnded = true;
+      if (this.webmPushUrl.length > 0) {
+        finishPushStream(this.webmPushUrl);
+      }
       this.webmSubscribers.forEach((chain, connection) => {
         const next = chain.then(() => connection.send({ data: '0\r\n\r\n' })).catch(() => {}).finally(() => {
           this.webmSubscribers.delete(connection);
@@ -221,6 +256,15 @@ export class FragmentPlaylist {
   close(): void {
     this.closed = true;
     this.webmEnded = true;
+    this.webmDelivered = false;
+    if (this.webmPushUrl.length > 0) {
+      const pushUrl = this.webmPushUrl;
+      this.webmPushUrl = '';
+      try {
+        unregisterStream(pushUrl);
+      } catch (_) {
+      }
+    }
     this.webmSubscribers.clear();
     this.webmChunks = [];
     this.webmInit = undefined;
@@ -240,11 +284,28 @@ export class FragmentPlaylist {
     if (this.closed || bytes.byteLength === 0) {
       return;
     }
-    const payload = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? bytes.buffer : bytes.slice().buffer;
-    await connection.send({ data: bytes.byteLength.toString(16) + '\r\n' });
-    await connection.send({ data: payload });
-    await connection.send({ data: '\r\n' });
+    // 按 256 KiB 切片发送 HTTP chunked 帧：避免把 10~15 MB 单个 WebM 分片一次塞进
+    // TCPSocketConnection.send() 导致内核回环缓冲背压阻塞 FFRT 线程超过 1s。
+    const sliceLimit = 262144;
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      if (this.closed) {
+        return;
+      }
+      const end = Math.min(offset + sliceLimit, bytes.byteLength);
+      const len = end - offset;
+      const head = len.toString(16) + '\r\n';
+      const headLen = head.length;
+      const frame = new Uint8Array(headLen + len + 2);
+      for (let i = 0; i < headLen; i++) {
+        frame[i] = head.charCodeAt(i);
+      }
+      frame.set(bytes.subarray(offset, end), headLen);
+      frame[headLen + len] = 13; // '\r'
+      frame[headLen + len + 1] = 10; // '\n'
+      await connection.send({ data: frame.buffer });
+      offset = end;
+    }
   }
 
   private attachWebmSubscriber(connection: socket.TCPSocketConnection): void {
@@ -258,6 +319,8 @@ export class FragmentPlaylist {
     }
     const initBytes = this.webmInit;
     const existing = this.webmChunks.slice();
+    this.webmDelivered = true;
+    this.webmChunks = [];
     const header = 'HTTP/1.1 200 OK\r\nContent-Type: video/webm\r\nTransfer-Encoding: chunked\r\n' +
       'Connection: close\r\nCache-Control: no-store\r\n\r\n';
     const initialChain = (async (): Promise<void> => {
@@ -272,7 +335,11 @@ export class FragmentPlaylist {
         this.connections.delete(connection);
         await connection.close().catch(() => {});
       }
-    })().catch(() => {
+    })().catch((error: BusinessError) => {
+      if (!this.closed) {
+        hilog.warn(0x0, 'PlayerRelay', 'WebM relay initial write failed: code=%{public}d msg=%{public}s',
+          error?.code ?? -1, error?.message ?? `${error}`);
+      }
       this.webmSubscribers.delete(connection);
       this.connections.delete(connection);
       connection.close().catch(() => {});

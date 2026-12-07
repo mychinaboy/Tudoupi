@@ -1,8 +1,7 @@
-import { MpvPlayerController, MediaStatus, PlaybackState, probeVideoSuperResolution } from '@yourpipe/libmpv-napi';
+import { MpvPlayerController, MediaStatus, PlaybackState } from '@yourpipe/libmpv-napi';
 import { hilog, recordNativeDiagLog } from '../utils/AppHilog';
 import { image } from '@kit.ImageKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
-import { HdrSupport } from './HdrSupport';
 
 const TAG = 'MpvPlayer';
 
@@ -83,9 +82,6 @@ export class MpvControlPlayer {
   private sourceGammaName: string = '';
   private sourcePrimariesName: string = '';
   private targetGammaName: string = '';
-  private srSupported: boolean = false;
-  private srWanted: boolean = false;
-  private srEngaged: boolean = false;
   private directVo: boolean = false;
   private onStarted?: () => void;
   private onCompleted?: () => void;
@@ -94,7 +90,7 @@ export class MpvControlPlayer {
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
     start: number, width: number, height: number, background?: BackgroundPlayback, startPaused?: boolean,
     audioUrl?: string, shaderCacheDir?: string, skipLoopFilter?: boolean, preferDirectVo?: boolean,
-    srAllowed?: boolean, audioDelaySec?: number) {
+    audioDelaySec?: number) {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
@@ -144,21 +140,11 @@ export class MpvControlPlayer {
         }
       }
       this.controller.setStatsObservationEnabled(true);
-      // 华为超分（VPE 细节增强，HIGH 档官方规范：SDR + NV12/NV21 + 宽高 [512, 2000]）：
-      // 仅在 ≤1080p SDR（硬解或软解 NV12 直出）时尝试接入；≥1440p 或 HDR 直接跳过，避免起播时无效建链。
-      this.srSupported = probeVideoSuperResolution();
-      this.srWanted = (srAllowed !== false) && this.srSupported &&
-        AppStorage.get<boolean>('srEnabled') !== false;
-      if (this.srWanted) {
-        this.srEngaged = true;
-        this.controller.setSuperResolutionEnabled(true);
-      }
       this.controller.setMedia(url, Math.max(0, Math.round((start - base) * 1000)));
       hilog.info(0, TAG,
-        'Starting libmpv bridge, vo %{public}s, hwdec %{public}s, super resolution %{public}s, skiploop=%{public}s, shaderCache=%{public}s',
+        'Starting libmpv bridge, vo %{public}s, hwdec %{public}s, skiploop=%{public}s, shaderCache=%{public}s',
         this.directVo ? 'ohos-direct' : 'gpu-next',
         hwdecOnly ? 'hw-only' : 'auto(hw-first)',
-        this.srWanted ? 'wanted' : 'off',
         skipLoopFilter ? 'nonkey' : 'default',
         shaderCacheDir ? 'on' : 'off');
     } else {
@@ -207,24 +193,7 @@ export class MpvControlPlayer {
     this.sourceGammaName = this.controller.getProperty('video-params/gamma');
     this.sourcePrimariesName = this.controller.getProperty('video-params/primaries');
     this.targetGammaName = this.controller.getProperty('video-target-params/gamma');
-    // 华为超分门控：
-    // - HDR 片源经 VPE 链路会丢失 HDR 送显标签，一律停用；
-    // - vo=ohos-direct 软解直出 NV12 符合 VPE 官方“软解填 NV12 window”规格，在 [512, 2000] SDR 内放行；
-    // - vo=gpu-next 软解经 VPE 会不出画面，保持停用。
-    const isHdr = HdrSupport.isHdrTransfer(this.sourceGammaName);
-    const softDecode = this.decoderName === 'no';
-    const inVpeRange = (this.widthPx === 0 || (this.widthPx >= 512 && this.widthPx <= 2000)) &&
-      (this.height === 0 || (this.height >= 512 && this.height <= 2000));
-    const srEffective = this.srWanted && !isHdr && (this.directVo ? inVpeRange : !softDecode);
-    let surfaceNeedsSync = this.height !== prevHeight || this.widthPx !== prevWidth;
-    if (srEffective !== this.srEngaged) {
-      this.srEngaged = srEffective;
-      this.controller.setSuperResolutionEnabled(srEffective);
-      surfaceNeedsSync = true;
-      hilog.info(0, TAG, 'Super resolution %{public}s, source gamma %{public}s, hwdec %{public}s',
-        srEffective ? 'engaged' : 'released', this.sourceGammaName, this.decoderName);
-    }
-    if (surfaceNeedsSync) {
+    if (this.height !== prevHeight || this.widthPx !== prevWidth) {
       this.syncEffectiveSurfaceSize();
     }
     if ((status & MediaStatus.End) !== 0) {
@@ -369,9 +338,8 @@ export class MpvControlPlayer {
     this.appliedSurfaceHeight = targetH;
     this.controller.setVideoSurfaceSize(targetW, targetH);
     hilog.info(0, TAG,
-      'DPU surface sync: render %{public}dx%{public}d (physical %{public}dx%{public}d, video %{public}dx%{public}d, sr=%{public}s)',
-      targetW, targetH, this.surfaceWidth, this.surfaceHeight, this.widthPx, this.height,
-      this.srEngaged ? 'on' : 'off');
+      'DPU surface sync: render %{public}dx%{public}d (physical %{public}dx%{public}d, video %{public}dx%{public}d)',
+      targetW, targetH, this.surfaceWidth, this.surfaceHeight, this.widthPx, this.height);
   }
 
   resize(width: number, height: number): void {
@@ -456,17 +424,15 @@ export class MpvControlPlayer {
     return this.targetGammaName;
   }
 
-  /** 华为超分链路当前是否实际生效（读 native 虚拟属性，失败回退后为 false）。 */
-  superResolutionEngaged(): boolean {
-    return this.active && this.controller.getProperty('super-resolution') === 'on';
-  }
-
   currentTime(): number {
     return this.clock;
   }
 
   duration(): number {
-    return this.active ? this.controller.getDuration() / 1000 : 0;
+    // SABR relay 的 m3u8 从起播点（base）开始，mpv demuxer 只报剩余时长；
+    // 全片时长须加回 base，否则续播场景（如 31s 处起播剩余 9s 的源）会把
+    // this.duration 毒化为 9：进度条>100%、看门狗误判提前完成、进度记录错乱。
+    return this.active ? this.base + this.controller.getDuration() / 1000 : 0;
   }
 
   setPresentation(title: string, artist: string, artwork?: image.PixelMap | string): void {

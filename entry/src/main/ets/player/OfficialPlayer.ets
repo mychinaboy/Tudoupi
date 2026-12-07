@@ -14,6 +14,19 @@ export interface StreamVideoFormat {
   xtags: string;
 }
 
+/** 首页预热种子的 AppStorage 交接载荷（键 'sabrPrewarm'，Index 生产 / Watch 消费）：
+ *  id=视频 id、url=页内 SABR POST URL、b=请求体 b64、ua=预热页 UA、durMs=全片时长、
+ *  formats=页内格式梯子、at=捕获时刻；伴生小键 'sabrPrewarmMeta'="<id>|<at>" 供廉价探测。 */
+export interface SabrPrewarmSeed {
+  id: string;
+  url: string;
+  b: string;
+  ua: string;
+  durMs: number;
+  formats: StreamVideoFormat[];
+  at: number;
+}
+
 export interface PlayerState {
   ready: boolean;
   state: number;

@@ -208,14 +208,6 @@ napi_value GetHwdecCodecsWhitelist(napi_env env, napi_callback_info /*info*/)
     return MakeString(env, "h264,hevc,vp8,vp9,av1");
 }
 
-// No VPE on the emulator: super-resolution unsupported on the x86_64 stub.
-napi_value ProbeVideoSuperResolution(napi_env env, napi_callback_info /*info*/)
-{
-    napi_value result = nullptr;
-    napi_get_boolean(env, false, &result);
-    return result;
-}
-
 napi_value RegisterDirectStream(napi_env env, napi_callback_info /*info*/)
 {
     return MakeString(env, "");
@@ -292,7 +284,6 @@ napi_value Init(napi_env env, napi_value exports)
         {"isPlaying", nullptr, IsPlaying, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setVideoSurfaceSize", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setVideoSurfaceId", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"setSuperResolutionEnabled", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDiagLogListener", nullptr, SetDiagLogListener, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setHttpProxyEnv", nullptr, SetHttpProxyEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDuration", nullptr, GetDuration, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -303,7 +294,6 @@ napi_value Init(napi_env env, napi_value exports)
         {"muxMedia", nullptr, MuxMedia, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"probeVideoHwDecoders", nullptr, ProbeVideoHwDecoders, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getHwdecCodecsWhitelist", nullptr, GetHwdecCodecsWhitelist, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"probeVideoSuperResolution", nullptr, ProbeVideoSuperResolution, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerDirectStream", nullptr, RegisterDirectStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerHlsStream", nullptr, RegisterHlsStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerPushStream", nullptr, RegisterPushStream, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -62,15 +62,6 @@ export function getHwdecCodecsWhitelist(): string {
   return nativeModule.getHwdecCodecsWhitelist();
 }
 
-/**
- * Cached device probe: whether the Huawei Video Processing Engine detail
- * enhancer (video super-resolution) is available. false on unsupported
- * devices and the x86_64 emulator stub.
- */
-export function probeVideoSuperResolution(): boolean {
-  return nativeModule.probeVideoSuperResolution();
-}
-
 export interface NativeDirectStreamSpec {
   url: string;
   userAgent?: string;

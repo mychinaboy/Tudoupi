@@ -43,6 +43,8 @@ export class FragmentPlaylist {
   private webmDelivered: boolean = false;
   private webmSubscribers = new Map<socket.TCPSocketConnection, Promise<void>>();
   private webmEnded: boolean = false;
+  private lastAppendAt: number = 0;
+  private playlistServed: boolean = false;
 
   constructor(cacheDirectory?: string) {
     if (cacheDirectory) {
@@ -69,6 +71,50 @@ export class FragmentPlaylist {
   setInit(bytes: Uint8Array, timelineStart: number): void {
     this.init = bytes;
     this.sourceEnd = timelineStart;
+  }
+
+  // 直播跳变对齐：init 包可能在跳变前发布（timelineStart=跳变前首个视频分片），
+  // 随后首个媒体分片实际落在跳变后的位置。把合成时间线起点抬到真实内容位
+  // 置，避免后续媒体分片被累计在过期时间线上，导致 mpv 启动 seek 超出可用
+  // 数据而永久无法完成（hilog-r29 两路直播切画质复现）。列表为空时任意抬
+  // 升都生效（hilog-r30 館長/回滚路径验证）；列表非空时已映射分片不可回溯
+  // 改写，仅容忍 ≤8s 抬升（mpv 可跨小 PTS 跳变，hilog-r30 實測 ≤3.2s 全部
+  // 被容忍），>8s 的内容空洞由调用方重建原生实例处理。返回实际抬升量。
+  alignTimeline(start: number): number {
+    if (this.closed || this.ended || !this.init ||
+      !Number.isFinite(start) || start <= this.sourceEnd) {
+      return 0;
+    }
+    const tolerance = this.items.length > 0 ? 8 : 0;
+    const delta = start - this.sourceEnd;
+    if (delta <= tolerance) {
+      return 0;
+    }
+    this.sourceEnd = start;
+    hilog.info(0x0, 'PlayerRelay', 'Aligned timeline to %{public}d ms (delta=%{public}d ms, items=%{public}d)',
+      Math.round(start * 1000), Math.round(delta * 1000), this.items.length);
+    return delta;
+  }
+
+  // 时间线大跳变（内容空洞）后铰掉空洞前分片：mpv 按 fMP4 内部 tfdt 时间戳
+  // 解码，播放列表一旦同时包含空洞两侧分片，mpv 在空洞边界会触发 audio
+  // timestamp reset 永久冻结（hilog-r30 CTITV 直播切画质实测：seg0/seg1 各
+  // 自音视频连续但相隔 10s）。仅在原生实例重建前调用；与 beginNear 的常规
+  // 铰头一致，对在途 HTTP 连接安全。返回移除的分片数。
+  trimBefore(start: number): number {
+    if (this.closed || !Number.isFinite(start)) {
+      return 0;
+    }
+    let index = 0;
+    while (index < this.items.length && this.items[index].start + this.items[index].seconds <= start) {
+      index++;
+    }
+    if (index <= 0) {
+      return 0;
+    }
+    this.items.splice(0, index).forEach(item => { this.alongside -= item.bytes?.length ?? 0; });
+    this.inMemoryStart = Math.max(0, this.inMemoryStart - index);
+    return index;
   }
 
   setWebmInit(bytes: Uint8Array): string {
@@ -134,6 +180,7 @@ export class FragmentPlaylist {
     this.items.push({ sequence: this.next++, start: this.sourceEnd, seconds, bytes });
     this.sourceEnd += seconds;
     this.alongside += bytes.byteLength;
+    this.lastAppendAt = Date.now();
     this.ended = end;
     hilog.info(0x0, 'PlayerRelay', 'Published media segment %{public}d through %{public}d ms, end=%{public}d',
       this.next - 1, Math.round(this.sourceEnd * 1000), end ? 1 : 0);
@@ -225,7 +272,10 @@ export class FragmentPlaylist {
     for (const item of this.items) {
       largest = Math.max(largest, Math.ceil(item.seconds));
     }
-    return Math.min(8, Math.max(4, largest));
+    // M3 批1 秒播调优：clamp 由 [4,8] 收紧到 [3,7]，早 ~1s 放行；典型 5s 分片
+    // ceil 后为 5-6 不受影响，仅长分片（>8s）与极短分片（<4s）阈值下调。
+    // 回退值：Math.min(8, Math.max(4, largest))。
+    return Math.min(7, Math.max(3, largest));
   }
 
   // 不额外 +1：targetDuration 按 ceil(分片时长) 取整，v1.0.12 实测直播
@@ -234,7 +284,9 @@ export class FragmentPlaylist {
   // 走。window = target + preroll 时 ahead = target（不变量取等号仍成立），
   // ceil 相对真实分片时长的余量已留给 FFmpeg 的重载间隔。
   startupWindowSeconds(preroll: number): number {
-    return Math.min(12, this.startupTargetDuration() + Math.max(0, preroll));
+    // M3 批1：cap 由 12 下调到 10（切画质长窗口场景早 ~2s 放行；首开窗口
+    // = target+2 通常 < 10 不触 cap）。回退值：Math.min(12, ...)。
+    return Math.min(10, this.startupTargetDuration() + Math.max(0, preroll));
   }
 
   beginNear(seconds: number, nativePlayback: boolean = false, preroll: number = 3): number {
@@ -407,6 +459,26 @@ export class FragmentPlaylist {
     return this.encoder.encodeInto(lines.join('\n') + '\n');
   }
 
+  // FFmpeg 的 HLS live 重载以 TARGETDURATION 为间隔：mpv 首次 m3u8 只拿到
+  // 单个分片时，若该分片不足以起播（音/视轨不齐），要干等一个完整重载间隔
+  // （实测 6~7s）才拿得到后续分片。首次播放列表请求先等满 3 个分片（或流已
+  // 结束），让 mpv 一次拿到足够起播的窗口；4s 上限防止 UMP 断供时连单分片
+  // 清单都拿不到（accept 的 8s 连接超时覆盖此等待）。
+  // r17 实证（直播 MSE 捕获断供型会话）：FFmpeg 打开 URL 会拉取 playlist 两
+  // 次（probe 探测一次 + hls read_header 一次），断供下每次都等满 4s 上限，
+  // start-file→file-loaded 卡 8.45-8.53s（Pattern X 的 9s 主成分）。故：
+  // 1) playlistServed——首服后所有后续请求（含 read_header 与播放中的 live
+  //    重载）立即返回，消除双等待叠加；
+  // 2) 断流豁免——已有分片但 >600ms 无新分片（直播接管后页面供片停滞的典
+  //    型形态）时不再苦等 3 个，按现有分片立即放行。
+  private async awaitStartupEntries(): Promise<void> {
+    const deadline = Date.now() + 4000;
+    while (!this.closed && !this.ended && this.next < 3 && Date.now() < deadline &&
+      (this.next === 0 || Date.now() - this.lastAppendAt < 600)) {
+      await new Promise<void>(resolve => setTimeout(resolve, 120));
+    }
+  }
+
   private async reply(connection: socket.TCPSocketConnection, request: string): Promise<void> {
     const match = /^(GET|HEAD) (\/[^ ]*) HTTP\/1\.[01]\r\n/.exec(request);
     let type = 'video/mp4';
@@ -414,6 +486,10 @@ export class FragmentPlaylist {
     if (match && match[2].startsWith(this.token)) {
       const path = match[2].slice(this.token.length);
       if (path === 'stream.m3u8') {
+        if (!this.playlistServed) {
+          this.playlistServed = true;
+          await this.awaitStartupEntries();
+        }
         content = this.manifest();
         type = 'application/vnd.apple.mpegurl';
       } else if (path === 'init.mp4') {

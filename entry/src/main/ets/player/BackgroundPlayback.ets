@@ -5,36 +5,45 @@ import { hilog } from '../utils/AppHilog';
 import { image } from '@kit.ImageKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
-// 一个 Ability 仅允许存在一个 AVSession，且 destroy 是异步接口：页面切换
-// （自动连播/点开推荐）时旧页 close() 排队的 destroy 尚未完成，新页
-// createAVSession 会失败，错误被吞掉后该视频的 AVSession 与长时任务永久
-// 缺失，后台音频随之中断。全局串行链保证 destroy 先于下一次 create 完成；
-// 创建重试兜底残余竞态。另外原生 IsValid() 要求 speed > 0（见
-// publishPlaybackState）。
-let avSessionGate: Promise<void> = Promise.resolve();
+// 一个 Ability 仅允许存在一个 AVSession。此前每页各自 create/destroy，
+// 页面快速切换（shorts 连播）时旧页 destroy 未完成、新页 create 必然
+// 6600101 "session is existed"，重试 6 次仍失败则该视频后台音频永久缺失。
+// 改为应用级单例：整个进程只创建一次、永不销毁，play/pause/stop/seek
+// 事件路由到当前活跃页（active），页面 close() 仅让出 active 身份并停止
+// 自己的长时任务。另外原生 IsValid() 要求 speed > 0（见 publishPlaybackState）。
+let sharedSession: avSession.AVSession | undefined;
+let sharedCreating: Promise<avSession.AVSession> | undefined;
+let active: BackgroundPlayback | undefined;
 
-const AVSESSION_CREATE_ATTEMPTS = 6;
-const AVSESSION_RETRY_DELAY_MS = 400;
-
-async function createVideoSession(context: common.UIAbilityContext): Promise<avSession.AVSession> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await avSession.createAVSession(context, 'Tudoupi', 'video');
-    } catch (error) {
-      const err = error as BusinessError;
-      if (attempt >= AVSESSION_CREATE_ATTEMPTS - 1) {
-        throw new Error(`avsession create failed after ${AVSESSION_CREATE_ATTEMPTS} attempts: `
-          + `${err.code} ${err.message ?? ''}`);
-      }
-      hilog.warn(0x0, 'VideoLink', 'AVSession create attempt %{public}d failed code=%{public}d',
-        attempt, err.code);
-      await new Promise<void>(resolve => setTimeout(resolve, AVSESSION_RETRY_DELAY_MS));
-    }
+async function ensureSession(context: common.UIAbilityContext): Promise<avSession.AVSession> {
+  if (sharedSession) {
+    return sharedSession;
   }
+  if (!sharedCreating) {
+    sharedCreating = avSession.createAVSession(context, 'Tudoupi', 'video').then(async (session) => {
+      try {
+        session.on('play', () => active?.sessionControl(true));
+        session.on('pause', () => active?.sessionControl(false));
+        session.on('stop', () => active?.sessionControl(false));
+        session.on('seek', (milliseconds: number) => active?.sessionSeek(milliseconds / 1000));
+        await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY);
+        await session.activate();
+      } catch (error) {
+        await session.destroy().catch(() => {});
+        const err = error as BusinessError;
+        throw new Error(`avsession setup failed: ${err.code} ${err.message ?? ''}`);
+      }
+      sharedSession = session;
+      return session;
+    });
+    sharedCreating.catch(() => {
+      sharedCreating = undefined;
+    });
+  }
+  return sharedCreating;
 }
 
 export class BackgroundPlayback {
-  private session?: avSession.AVSession;
   private taskId?: number;
   private queue: Promise<void> = Promise.resolve();
   private playing: boolean = false;
@@ -61,6 +70,15 @@ export class BackgroundPlayback {
     this.seekTo = seekTo;
   }
 
+  /** 共享 AVSession 的播控事件入口（模块级路由，见 ensureSession）。 */
+  sessionControl(playing: boolean): void {
+    this.control(playing);
+  }
+
+  sessionSeek(seconds: number): void {
+    this.seekTo?.(seconds);
+  }
+
   setPresentation(title: string, artist: string, artwork?: image.PixelMap | string): void {
     if (this.title === title && this.artist === artist && this.artwork === artwork) {
       return;
@@ -68,7 +86,7 @@ export class BackgroundPlayback {
     this.title = title;
     this.artist = artist;
     this.artwork = artwork;
-    if (this.session && this.playing) {
+    if (active === this && this.playing) {
       this.queue = this.queue.then(() => this.publishMetadata()).catch(() => {});
     }
   }
@@ -83,7 +101,7 @@ export class BackgroundPlayback {
     const jump = Math.abs(positionMs - this.positionMs) >= 2000;
     if (durationMs !== this.durationMs) {
       this.durationMs = durationMs;
-      if (this.session) {
+      if (active === this) {
         this.queue = this.queue.then(() => this.publishMetadata()).catch(() => {});
       }
     }
@@ -91,7 +109,7 @@ export class BackgroundPlayback {
     this.speed = Number.isFinite(speed) && speed > 0 ? speed : 1;
     // 稳定播放期每 5s 校准一次 AVSession 时间轴（系统按 speed+updateTime 自行外推），
     // 暂停/seek/倍速/时长变更仍即时上报，避免 4K60 高负载时每秒刷 IPC 触发 timeout。
-    if (!this.session || this.timelineQueued ||
+    if (active !== this || this.timelineQueued ||
       (!changed && !jump && Date.now() - this.lastTimelineUpdate < 5000)) {
       return;
     }
@@ -155,19 +173,16 @@ export class BackgroundPlayback {
   close(): void {
     this.update(false, '');
     this.queue = this.queue.then(async () => {
-      const session = this.session;
-      this.session = undefined;
-      if (session) {
-        // destroy 排入全局串行链：新页的 createAVSession 会等它完成。
-        const release = avSessionGate.then(() => session.destroy());
-        avSessionGate = release.catch(() => {});
-        await release.catch(() => {});
+      // 让出活跃身份：后续系统媒体控制事件不再路由到本页。共享 AVSession
+      // 不销毁（单例常驻），新页 apply(true) 直接复用。
+      if (active === this) {
+        active = undefined;
       }
     }).catch(() => {});
   }
 
   private async publishMetadata(): Promise<void> {
-    if (!this.session) {
+    if (active !== this || !sharedSession) {
       return;
     }
     const metadata: avSession.AVMetadata = { assetId: this.assetId, title: this.title || 'Tudoupi' };
@@ -180,7 +195,7 @@ export class BackgroundPlayback {
     if (this.artwork) {
       metadata.mediaImage = this.artwork;
     }
-    await this.session.setAVMetadata(metadata).catch((error: BusinessError) => Promise.reject(error));
+    await sharedSession.setAVMetadata(metadata).catch((error: BusinessError) => Promise.reject(error));
     if (this.artwork) {
       hilog.info(0x0, 'PlayerRelay', 'AVSession creator artwork published pixelMap=%{public}d',
         typeof this.artwork === 'string' ? 0 : 1);
@@ -188,6 +203,9 @@ export class BackgroundPlayback {
   }
 
   private async publishPlaybackState(playing: boolean): Promise<void> {
+    if (active !== this || !sharedSession) {
+      return;
+    }
     const now = Date.now();
     this.lastTimelineUpdate = now;
     // 原生校验 AVPlaybackState::IsValid() 强制 speed > 0（暂停时传 0 或缺省
@@ -201,7 +219,7 @@ export class BackgroundPlayback {
     if (this.durationMs > 0) {
       state.duration = this.durationMs;
     }
-    await this.session?.setAVPlaybackState(state).catch((error: BusinessError) => Promise.reject(error));
+    await sharedSession.setAVPlaybackState(state).catch((error: BusinessError) => Promise.reject(error));
   }
 
   private async apply(playing: boolean): Promise<void> {
@@ -217,32 +235,9 @@ export class BackgroundPlayback {
     if (!this.playing) {
       return;
     }
-    if (!this.session) {
-      // 创建排入全局串行链：等待旧页排在前面的 destroy 完成后再创建。
-      const creation = avSessionGate.then(async () => {
-        if (!this.playing || this.session) {
-          return;
-        }
-        const session = await createVideoSession(this.context);
-        try {
-          session.on('play', () => this.control(true));
-          session.on('pause', () => this.control(false));
-          session.on('stop', () => this.control(false));
-          if (this.seekTo) {
-            session.on('seek', (milliseconds: number) => this.seekTo?.(milliseconds / 1000));
-          }
-          await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY);
-          await session.activate();
-          this.session = session;
-        } catch (error) {
-          await session.destroy().catch(() => {});
-          const err = error as BusinessError;
-          throw new Error(`avsession setup failed: ${err.code} ${err.message ?? ''}`);
-        }
-      });
-      avSessionGate = creation.catch(() => {});
-      await creation;
-    }
+    await ensureSession(this.context);
+    // 接管共享 AVSession：本页成为系统媒体控制（播控中心/耳机键）的路由目标。
+    active = this;
     await this.publishMetadata().catch((error: BusinessError) => {
       hilog.warn(0x0, 'PlayerRelay', 'Media metadata update failed code=%{public}d', error.code);
     });

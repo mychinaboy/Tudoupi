@@ -39,6 +39,7 @@ import { HttpProxyOptions } from '../network/HttpProxyOptions';
 import { PotTokenProvider } from './PotTokenProvider';
 import { buildYoutubeCookie } from './SubtitleTracks';
 import { FragmentPlaylist } from './FragmentPlaylist';
+import { SabrMediaSink, StreamSession } from './ShortsMediaCache';
 import {
   cancelNativeUmpRound,
   finishPushStream,
@@ -1894,6 +1895,14 @@ function pbAppendVarintField(out: number[], field: number, v: number): void {
   pbAppendVarint(out, v);
 }
 
+function pbAppendFixed32Field(out: number[], field: number, v: number): void {
+  pbAppendTag(out, field, 5);
+  out.push(v & 0xff);
+  out.push((v >>> 8) & 0xff);
+  out.push((v >>> 16) & 0xff);
+  out.push((v >>> 24) & 0xff);
+}
+
 function pbAppendBytesField(out: number[], field: number, payload: Uint8Array): void {
   pbAppendTag(out, field, 2);
   pbAppendLen(out, payload.length);
@@ -2787,6 +2796,41 @@ function sabrAudioEntryFromSeed(seed: Uint8Array): Uint8Array {
   return pbBuildFormatId(140);
 }
 
+/** Pattern-B 合成种子：页面 12s 内只发 continuation、init(cas) 始终缺席时（r10
+ *  JPTY2KiZYzM：4 请求全 cont，field 6 证据命中而 cas 永不到来，只能 12s 兜底走
+ *  MSE，总启动 17~21s），以归属命中的 continuation 体为底合成 init 种子：
+ *  - 保留 cont 的 field 5 ustreamerConfig 与 field 19 streamerContext——两者页内
+ *    player response 均无（D4.2 实证缺 uconf 必报 sabr.malformed_config），只能取
+ *    自页面自己的 POST；若 continuation 不携带则返回 undefined，行为退回原兜底；
+ *  - 剥会话状态字段（1 cas/2 selected/3 buffered/4 ptm/6 last-segment/16-18
+ *    preferred/21-23/1000 clip 状态），重填合成 ClientAbrState（D4/SmartTube 最小
+ *    配方：ptm 0、field 35 fixed32=1、40=2、46=0、68=0、22 停顿 0、23 带宽 2Mbps）
+ *    与 itag=140 音频 FormatId（优先复用 cont 自带 field 16 xtag 条目）；
+ *  - field 17 视频 FormatId 无需预置：SabrStreamSession 每轮按调用方 spec 重写。
+ *  合成体与真实 init 同构，SabrStreamSession 构造（要求 field 1）与逐轮请求全兼容。 */
+export function sabrSynthSeedFromCont(cont: Uint8Array): Uint8Array | undefined {
+  const uconf = pbFindBytesField(cont, 5);
+  const ctx = pbFindBytesField(cont, 19);
+  if (!uconf || uconf.length === 0 || !ctx || ctx.length === 0) {
+    hilog.info(0x0, TAG, 'SABR synth diag: cont uconfLen=%{public}d ctxLen=%{public}d len=%{public}d',
+      uconf ? uconf.length : -1, ctx ? ctx.length : -1, cont.length);
+    return undefined;
+  }
+  const audioEntry = sabrAudioEntryFromSeed(cont);
+  const out: number[] = pbStripTopFields(cont, [1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 23, 1000]);
+  const cas: number[] = [];
+  pbAppendVarintField(cas, 28, 0);
+  pbAppendFixed32Field(cas, 35, 1);
+  pbAppendVarintField(cas, 40, 2);
+  pbAppendVarintField(cas, 46, 0);
+  pbAppendVarintField(cas, 68, 0);
+  pbAppendVarintField(cas, 22, 0);
+  pbAppendVarintField(cas, 23, 2000000);
+  pbAppendBytesField(out, 1, new Uint8Array(cas));
+  pbAppendBytesField(out, 16, audioEntry);
+  return new Uint8Array(out);
+}
+
 // ===================== M2：SABR 流式会话（Watch 原生播放数据源） =====================
 
 /**
@@ -2796,21 +2840,125 @@ function sabrAudioEntryFromSeed(seed: Uint8Array): Uint8Array {
  * 空 + tfdt 去重集），内存只保留 init 与待发布残余；moof 跨包连续重编号。
  */
 /**
+ * 解码 hook 捕获的 UMP POST base64 体（init/continuation 皆可），失败返回
+ * undefined。continuation 请求不带 cas 不能作种子，但其 field 6 format_id 仍是
+ * 会话归属证据（v5），解码不能以 cas 为前提。
+ */
+export function umpBodyBytes(b64: string): Uint8Array | undefined {
+  try {
+    const buf = buffer.from(b64, 'base64');
+    return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length));
+  } catch (error) {
+    const err = error as BusinessError;
+    hilog.warn(0x0, TAG, 'umpBodyBytes failed len=%{public}d head=%{public}s tail=%{public}s err=%{public}s',
+      b64.length, b64.slice(0, 24), b64.slice(Math.max(0, b64.length - 24)),
+      err.message ?? String(error));
+    return undefined;
+  }
+}
+
+/**
  * 解码 hook 捕获的 SABR POST base64 体；仅当含 clientAbrState（field 1，会话 init
  * 请求特征——continuation 请求不带）时返回字节，否则 undefined。
  */
 export function sabrDecodeSeed(b64: string): Uint8Array | undefined {
-  try {
-    const buf = buffer.from(b64, 'base64');
-    const raw = new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length));
-    const cas = pbFindBytesField(raw, 1);
-    if (!cas || cas.length === 0) {
-      return undefined;
-    }
-    return raw;
-  } catch (error) {
+  const raw = umpBodyBytes(b64);
+  if (raw === undefined) {
     return undefined;
   }
+  const cas = pbFindBytesField(raw, 1);
+  if (!cas || cas.length === 0) {
+    return undefined;
+  }
+  return raw;
+}
+
+/** UMP 会话键：URL 的 id= 参数（服务端会话号 o-xxx）。rn 每请求递增，完整 URL
+ *  不能做聚合键；同一会话的 init 与 continuation 共享 id=。取不到返回空串。 */
+export function umpSessionKey(url: string): string {
+  const m = url.match(/[?&]id=([^&]+)/);
+  return m && m[1] ? m[1] : '';
+}
+
+/** UMP init 种子里的 FormatId 条目（VideoPlaybackAbrRequest 的 field 2 selected /
+ *  16 preferred audio / 17 preferred video / 18 preferred subtitle，
+ *  FormatId {itag=1, last_modified=2, xtags=3}）。 */
+export interface SabrSeedFormat {
+  itag: number;
+  lastModified: string;
+  xtags: string;
+}
+
+/** FormatId 子消息 {itag=1, last_modified=2, xtags=3} 解析；itag 无效返回 undefined。 */
+function parseSeedFormatId(entry: Uint8Array): SabrSeedFormat | undefined {
+  const itag = pbFindVarintField(entry, 1);
+  if (itag <= 0) {
+    return undefined;
+  }
+  const lm = pbFindVarintField(entry, 2);
+  const xt = pbFindBytesField(entry, 3);
+  return {
+    itag: itag,
+    lastModified: lm > 0 ? `${lm}` : '',
+    xtags: xt ? umpBytesToAscii(xt) : ''
+  };
+}
+
+/** 解析 UMP 请求体里全部格式条目。视频身份不在 UMP 请求 proto 里（URL 的 id=o- 是
+ *  服务端会话号，VideoPlaybackAbrRequest 也没有 videoId 字段），归属只能靠
+ *  (itag,lastModified) 与当前视频页内格式集比对——lastModified 是媒体文件级唯一，
+ *  广告/预加载 short 会话对不上，误喂会导致 sabr.no_video_selected。
+ *  v5：field 6（UnknownMessage1{format_id=1, lmt=2(sint64 zigzag)}）continuation
+ *  请求也携带，其嵌套 FormatId 同样入表——ladder 为空的 init 会话可凭 continuation
+ *  的 field 6 证据归属，纯音频/广告/预加载会话则因证据不匹配被排除。 */
+export function sabrSeedFormats(body: Uint8Array): SabrSeedFormat[] {
+  const out: SabrSeedFormat[] = [];
+  const pos: number[] = [0];
+  let guard = 0;
+  while (pos[0] < body.length && guard < 256) {
+    guard++;
+    const tagv = pbReadStdVarint(body, pos);
+    const field = Math.floor(tagv / 8);
+    const wire = tagv % 8;
+    if (wire === 0) {
+      pbReadStdVarint(body, pos);
+    } else if (wire === 2) {
+      const ln = pbReadStdVarint(body, pos);
+      const start = pos[0];
+      if (!(ln >= 0) || start + ln > body.length) {
+        break;
+      }
+      pos[0] += ln;
+      if (field === 6 && ln > 0) {
+        const entry = body.subarray(start, start + ln);
+        const fid = pbFindBytesField(entry, 1);
+        if (fid && fid.length > 0) {
+          const sf = parseSeedFormatId(fid);
+          if (sf !== undefined) {
+            if (sf.lastModified.length === 0) {
+              const lmt = pbFindVarintField(entry, 2);
+              if (lmt > 0) {
+                sf.lastModified = `${lmt % 2 === 0 ? lmt / 2 : -(lmt + 1) / 2}`;
+              }
+            }
+            out.push(sf);
+          }
+        }
+      } else if ((field === 2 || field === 16 || field === 17 || field === 18) && ln > 0) {
+        const sf = parseSeedFormatId(body.subarray(start, start + ln));
+        if (sf !== undefined) {
+          out.push(sf);
+        }
+      }
+    } else if (wire === 5) {
+      pos[0] += 4;
+    } else if (wire === 1) {
+      pos[0] += 8;
+    } else {
+      break;
+    }
+  }
+  return out;
 }
 
 export interface SabrVideoSpec {
@@ -2824,12 +2972,12 @@ export interface SabrVideoSpec {
   xtags: string;
 }
 
-export class SabrStreamSession {
+export class SabrStreamSession implements StreamSession {
   private readonly seed: Uint8Array;
   private readonly casTemplate: Uint8Array;
   private readonly audioEntry: Uint8Array;
   private readonly videoEntry: Uint8Array;
-  private readonly pageUmpUrl: string;
+  private pageUmpUrl: string;
   private readonly wvUa: string;
   private readonly videoItag: number;
   private readonly videoHeight: number;
@@ -2837,15 +2985,17 @@ export class SabrStreamSession {
   private readonly videoCodec: string;
   private readonly videoHdr: boolean;
   private readonly isWebm: boolean;
-  private readonly durationMs: number;
+  private durationMs: number;
   private readonly cacheDir?: string;
   private readonly rnBase: number;
   private readonly store: SabrUmpStore;
   relay?: FragmentPlaylist;
   relayUrl: string = '';
   audioRelayUrl: string = '';
+  cacheWriter?: SabrMediaSink;
   private rounds: number = 0;
   private rnBumps: number = 0;
+  private redirectFollows: number = 0;
   private moofSeq: number = 1;
   private pendingVideo: Mp4Part[] = [];
   private pendingAudio: Mp4Part[] = [];
@@ -2863,6 +3013,9 @@ export class SabrStreamSession {
   private pumping: boolean = false;
   private broken: boolean = false;
   private failedRounds: number = 0;
+  // v2.1.2 提速：降级实例挂起后台下载（取消在飞轮次，保留中继/缓冲），回滑晋升恢复续传。
+  private downloadSuspended: boolean = false;
+  private lastRoundAborted: boolean = false;
   private activeClient?: http.HttpRequest;
   private activeNativeRoundHandle: number = 0;
   private nativeWebmPushUrl: string = '';
@@ -2872,6 +3025,7 @@ export class SabrStreamSession {
   private nativeWebmSeqs: Set<number> = new Set<number>();
   private nativeUmpDisabled: boolean = false;
   private publishChain: Promise<void> = Promise.resolve();
+  private cacheWriterDone: boolean = false;
   // 服务器 NextRequestPolicy 退避：在此时刻前不发下一轮请求。
   private nextRequestAt: number = 0;
 
@@ -2938,6 +3092,23 @@ export class SabrStreamSession {
     return this.webmVideoLeadSec;
   }
 
+  /** 已发布媒体前沿（秒）——原生下载循环以此驱动 pump 与进度。 */
+  getPublishedVideoEnd(): number {
+    return this.publishedVideoEnd;
+  }
+
+  /** 中继是否已收尾（ENDLIST/近尾判定）——下载 EOF 判定。 */
+  isRelayFinished(): boolean {
+    const relay = this.relay;
+    return relay !== undefined && relay.isFinished();
+  }
+
+  updateDurationMs(ms: number): void {
+    if (ms > this.durationMs) {
+      this.durationMs = ms;
+    }
+  }
+
   /** 首轮流式请求：收到首批可读分片即刻开中继起播，余下分片在后台边下边喂。 */
   async start(startSeconds: number): Promise<boolean> {
     if (this.started) {
@@ -2963,10 +3134,11 @@ export class SabrStreamSession {
         this.store.audio.frags.length === 0) {
         return false;
       }
-      // WebM 音频单片 10s 会立即放行 mpv，至少等 2 片视频（~10s）或结束标记再放行，避免起播即饿死；
-      // fMP4 单片 ~5s 即足够 earlyStartNativePlayback 预热。
-      const minVideoFrags = this.isWebm && !this.store.endOfTrack ? 2 : 1;
-      return videoFragCount() >= minVideoFrags;
+      // 首片视频分片到达即开中继（fMP4 ~5s；WebM 原要求 2 片防饿死，M3 批1
+      // 下调到 1 片）：本门槛只影响暂停态 mpv 预热与 relay 开启时机，实际放行
+      // 仍由 FragmentPlaylist 启动窗口把关（ahead = window - preroll ≥ target
+      // 不变量防护），不会起播即饿死。回退值：webm 且未收尾时 2 片。
+      return videoFragCount() >= 1;
     };
 
     // 后台流式跑首轮：收到首批可播分片立即唤醒 start()，其余分片持续在后台推流。
@@ -3070,6 +3242,9 @@ export class SabrStreamSession {
       return false;
     }
     relay.setInit(initBytes, video.parts[0].at);
+    if (this.cacheWriter) {
+      await this.cacheWriter.setInit(initBytes, video.parts[0].at);
+    }
     this.relay = relay;
     this.relayUrl = url;
     this.audioRelayUrl = '';
@@ -3233,6 +3408,7 @@ export class SabrStreamSession {
           finishPushStream(this.nativeWebmPushUrl);
         }
         relay.finish();
+        this.completeCacheWriter(Math.max(this.publishedVideoEnd, this.durationMs / 1000));
         hilog.info(0x0, TAG, '[SABR] END_OF_TRACK relay finished published=%{public}d',
           relay.publishedCount());
       }
@@ -3251,14 +3427,27 @@ export class SabrStreamSession {
           finishPushStream(this.nativeWebmPushUrl);
         }
         relay.finish();
+        this.completeCacheWriter(Math.max(this.publishedVideoEnd, this.durationMs / 1000));
         hilog.info(0x0, TAG, '[SABR] near-end relay finished published=%{public}d', relay.publishedCount());
       }
     }
   }
 
+  /** 媒体已完整发布：落盘缓存 meta（幂等，之后 close 不再 abort）。 */
+  private completeCacheWriter(durationSec: number): void {
+    const writer = this.cacheWriter;
+    if (!writer || this.cacheWriterDone) {
+      return;
+    }
+    this.cacheWriterDone = true;
+    this.cacheWriter = undefined;
+    writer.finish(durationSec).catch(() => {});
+  }
+
   /** 补流：目标预加载窗口提升至 45s（上限 60s），边下边喂；首轮尚未收尾时避免重叠发请求。 */
   async pump(currentSeconds: number): Promise<void> {
-    if (this.broken || this.closed || this.pumping || this.roundInFlight || this.relay === undefined) {
+    if (this.broken || this.closed || this.pumping || this.roundInFlight || this.downloadSuspended ||
+      this.relay === undefined) {
       return;
     }
     this.pumping = true;
@@ -3308,6 +3497,48 @@ export class SabrStreamSession {
     await this.publishParts([], [], true, false);
   }
 
+  /** 挂起后台下载（v2.1.2 提速）：取消在飞的 UMP 轮次（C++ 侧 abort 后仍回
+   *  Done 事件，runRoundStreaming 正常收尾、不计失败轮），保留中继/已缓冲数据
+   *  供回滑重播；pump() 挂起期间不发起任何请求，resumeDownload() 后恢复续传。 */
+  suspendDownload(): void {
+    if (this.closed) {
+      return;
+    }
+    this.downloadSuspended = true;
+    if (this.activeNativeRoundHandle > 0) {
+      const handle = this.activeNativeRoundHandle;
+      this.activeNativeRoundHandle = 0;
+      try {
+        cancelNativeUmpRound(handle);
+      } catch (_) {
+      }
+    }
+    const client = this.activeClient;
+    this.activeClient = undefined;
+    if (client !== undefined) {
+      try {
+        client.off('dataReceive');
+      } catch (_) {
+      }
+      try {
+        client.destroy();
+      } catch (_) {
+      }
+    }
+    hilog.info(0x0, TAG, '[SABR] download suspended at %{public}ss (relayed)', this.publishedVideoEnd.toFixed(1));
+  }
+
+  resumeDownload(): void {
+    if (!this.downloadSuspended && this.failedRounds === 0) {
+      return;
+    }
+    this.downloadSuspended = false;
+    // 旧 .so 无 aborted 封送时挂起可能累计了失败轮，恢复时一并清零防误判 broken。
+    this.failedRounds = 0;
+    this.lastRoundAborted = false;
+    hilog.info(0x0, TAG, '[SABR] download resumed');
+  }
+
   close(): void {
     this.closed = true;
     this.relayReady = false;
@@ -3343,6 +3574,11 @@ export class SabrStreamSession {
     this.relay = undefined;
     this.relayUrl = '';
     this.audioRelayUrl = '';
+    const writer = this.cacheWriter;
+    this.cacheWriter = undefined;
+    if (writer && !this.cacheWriterDone) {
+      writer.abort();
+    }
     this.bufferedWebmFrags.clear();
     relay?.close();
   }
@@ -3509,6 +3745,9 @@ export class SabrStreamSession {
             this.store.errorType = ev.errorType;
             this.store.errorCode = ev.errorCode ?? -1;
           }
+          if (ev.aborted === true) {
+            this.lastRoundAborted = true;
+          }
           if (!this.closed && this.relayReady && this.nativeWebmPushUrl.length > 0) {
             flushPushStreamWebm(this.nativeWebmPushUrl, true);
           }
@@ -3531,6 +3770,7 @@ export class SabrStreamSession {
       return false;
     }
     this.roundInFlight = true;
+    this.lastRoundAborted = false;
     this.rounds++;
     this.rnBumps++;
     const tag = 'SABR-R' + this.rounds;
@@ -3589,6 +3829,10 @@ export class SabrStreamSession {
         return false;
       }
       if (result.totalBytes === 0) {
+        if (this.lastRoundAborted) {
+          // suspendDownload 主动取消（C++ 回 Done(aborted)）：非失败轮，resume 后续传。
+          return false;
+        }
         this.failedRounds++;
         hilog.warn(0x0, TAG, '[%{public}s] empty stream response http=%{public}d failed=%{public}d',
           tag, result.httpCode, this.failedRounds);
@@ -3609,7 +3853,25 @@ export class SabrStreamSession {
         return false;
       }
       if (this.store.redirect.length > 0) {
-        logChunked(`[${tag}] SABR_REDIRECT unsupported, session broken`, this.store.redirect);
+        // SABR_REDIRECT：服务器把会话迁移到新端点（cms_redirect，URL 内含新 id=），
+        // 客户端只需换请求 URL 继续同会话——seed/cas 全部不变（SmartTube
+        // SabrStream.processSabrRedirect 的 setUrl 同款语义）。此前直接判 broken，
+        // 靠已发布缓冲撑播，缓冲耗尽即播放卡死（v6 实测单轮 20 次）。
+        const target = this.store.redirect;
+        this.store.redirect = '';
+        if (this.relayReady) {
+          this.enqueuePublish(true);
+        }
+        if (this.redirectFollows < 5 && target.startsWith('https://') &&
+          target.includes('googlevideo.com/') && target.includes('id=')) {
+          this.redirectFollows++;
+          const hostMatch = /^[a-z]+:\/\/([^/?]+)/.exec(target);
+          hilog.info(0x0, TAG, '[%{public}s] SABR_REDIRECT; following #%{public}d to host=%{public}s',
+            tag, this.redirectFollows, hostMatch !== null ? hostMatch[1] : '?');
+          this.pageUmpUrl = target;
+          return true;
+        }
+        logChunked(`[${tag}] SABR_REDIRECT unsupported, session broken`, target);
         this.broken = true;
         return false;
       }
@@ -3722,13 +3984,21 @@ export class SabrStreamSession {
       const seconds = videoSec > 0 ? videoSec : audioSec;
       if (seconds >= 9.5 || i === group.length - 1) {
         if (seconds > 0) {
-          const packet = sabrBuildRelayPacket(chunk, this.moofSeq, seconds);
-          this.moofSeq += chunk.length;
-          const clipped = seconds > 19.9 ? 19.9 : seconds;
-          await relay.append(packet.bytes, clipped, end && i === group.length - 1);
-          if (videoSec > 0) {
-            this.publishedVideoEnd = Math.max(this.publishedVideoEnd, videoEnd);
+        const packet = sabrBuildRelayPacket(chunk, this.moofSeq, seconds);
+        this.moofSeq += chunk.length;
+        const clipped = seconds > 19.9 ? 19.9 : seconds;
+        await relay.append(packet.bytes, clipped, end && i === group.length - 1);
+        if (videoSec > 0) {
+          this.publishedVideoEnd = Math.max(this.publishedVideoEnd, videoEnd);
+        }
+        if (this.cacheWriter) {
+          const lastPart = i === group.length - 1;
+          if (!await this.cacheWriter.appendPacket(packet.bytes, clipped)) {
+            this.cacheWriter = undefined;
+          } else if (end && lastPart) {
+            this.completeCacheWriter(Math.max(this.publishedVideoEnd, this.durationMs / 1000));
           }
+        }
           hilog.info(0x0, TAG,
             '[SABR] packet parts=%{public}d bytes=%{public}d sec=%{public}s end=%{public}s pubEnd=%{public}s',
             chunk.length, packet.bytes.length, seconds.toFixed(1), `${end && i === group.length - 1}`,

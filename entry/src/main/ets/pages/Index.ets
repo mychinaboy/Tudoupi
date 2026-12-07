@@ -18,6 +18,7 @@ import { initializeUiLanguage, setUiLanguage, tr, UI_LANGUAGES } from '../i18n/U
 import { BrowseSnapshot, isNativeBrowsePath } from '../feed/NativeBrowseData';
 import { ADVANCE_SHORTS_FEED, decodeShortsCounts, decodeShortsFeed, READ_SHORTS_COUNTS, READ_SHORTS_FEED,
   ShortsCounts } from '../feed/ShortsFeed';
+import { ShortsFeedController } from '../feed/ShortsFeedController';
 import { WatchPage, WatchNavigation } from './Watch';
 import { EMBED_ORIGIN } from '../player/YouTubeLink';
 import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
@@ -28,13 +29,17 @@ import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
 import { NetworkProxyConfig, NetworkProxyStatus } from '../network/NetworkProxyConfig';
 import { ProxyHttp } from '../network/ProxyHttp';
-import { probeVideoHwDecoders, probeVideoSuperResolution } from '@yourpipe/libmpv-napi';
+import { probeVideoHwDecoders } from '@yourpipe/libmpv-napi';
 import { HdrSupport } from '../player/HdrSupport';
 import { SubtitleLlmConfig } from '../player/SubtitleLlmConfig';
 import { testLlmConnection } from '../player/SubtitleTranslator';
 import { PotTokenProvider } from '../player/PotTokenProvider';
 import { PotTokenWebRuntime } from '../components/PotTokenWebRuntime';
 import { isImmersiveMaterialSupported } from '../utils/ImmersiveCompat';
+import { util } from '@kit.ArkTS';
+import { PLAYER_CAPTURE_HOOK_SCRIPT, sabrDecodeSeed, sabrSeedFormats, sabrSynthSeedFromCont,
+  umpBodyBytes, umpSessionKey } from '../player/DirectLinkProbe';
+import { decodePlayer, READ_PLAYER, SabrPrewarmSeed, StreamVideoFormat } from '../player/OfficialPlayer';
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
@@ -47,6 +52,9 @@ const MINI_PLAYER_WIDTH = 202;
 const SEARCH_FAB_SIZE = 52;
 const SEARCH_FAB_GAP = 16;
 const LIGHT = $r('app.color.page_raised');
+/** 预热种子多槽容量（'sabrPrewarm' 数组上限）；过期修剪后腾出的槽位可复用。 */
+const PREWARM_SLOTS = 5;
+const PREWARM_TTL_MS = 5 * 60 * 1000;
 
 type TabParticleOptions = ParticleOptions<ParticleType.POINT, ParticleUpdater.CURVE, ParticleUpdater.CURVE,
   ParticleUpdater.NONE, ParticleUpdater.NONE, ParticleUpdater.NONE, ParticleUpdater.NONE>;
@@ -110,6 +118,12 @@ interface OpenSourceProject {
   symbol: Resource;
 }
 
+/** 预热页 __appDlUmpReqs 捕获条目（PLAYER_CAPTURE_HOOK_SCRIPT 的 {u,b} 子集）。 */
+interface PrewarmUmpCapture {
+  u?: string;
+  b?: string;
+}
+
 const OPEN_SOURCE_PROJECTS: OpenSourceProject[] = [
   { name: 'YourPipe', author: 'Ember5843', desc: '为 HarmonyOS 打造的开源第三方视频客户端。',
     url: 'https://github.com/Ember5843/YourPipe', symbol: $r('sys.symbol.rectangle_on_rectangle') },
@@ -163,9 +177,6 @@ struct Index {
   @StorageLink('playbackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('resumeEnabled') resumeEnabled: boolean = true;
   @StorageLink('hwdecEnabled') hwdecEnabled: boolean = true;
-  @StorageLink('srEnabled') srEnabled: boolean = false;
-  /** 设备是否支持华为超分（VPE 细节增强）；进程内缓存探针。 */
-  private srSupported: boolean = probeVideoSuperResolution();
   @State hwCapSummary: string = '';
   @StorageLink('loginPlayback') loginPlayback: boolean = true;
   @State shortsError: boolean = false;
@@ -230,7 +241,7 @@ struct Index {
   @State logLevel: string = 'all';
   @State logRecording: boolean = false;
   private rawLogLines: string[] = [];
-  @StorageLink('autoTranslate') @Watch('onAutoTranslateSettingChanged') autoTranslate: boolean = true;
+  @StorageLink('autoTranslate') @Watch('onAutoTranslateSettingChanged') autoTranslate: boolean = false;
   @StorageLink('networkProxyStatus') proxyStatus: NetworkProxyStatus = new NetworkProxyStatus();
   private proxyTestGeneration: number = 0;
   private browseTitles: Map<string, string> = new Map();
@@ -250,6 +261,10 @@ struct Index {
   private homeFallback: boolean = false;
   private homeSourceKey: string = '';
   private exhaustedHome: boolean = false;
+  /** 批5：原生首页刷新在途标记（滚动收割期间防重入）。 */
+  private homeNativeFeedBusy: boolean = false;
+  /** 批5：当前 homeWeb 实例是否已预热（提前触发页面首次续传加载）。 */
+  private homePrewarmed: boolean = false;
   private shortsWeb: webview.WebviewController = new webview.WebviewController();
   private shortsRefreshWeb: webview.WebviewController = new webview.WebviewController();
   private shortsRefreshRunning: boolean = false;
@@ -262,6 +277,12 @@ struct Index {
   private shortsHistory: WatchParams[] = [];
   private shortsIndex: number = -1;
   private shortsPrefetchGeneration: number = -1;
+  // —— 首页 SABR 预热（预热起播）——
+  private prewarmWeb: webview.WebviewController = new webview.WebviewController();
+  private prewarmAttached: boolean = false;
+  private prewarmGeneration: number = 0;
+  private prewarmId: string = '';
+  private prewarmDone: Set<string> = new Set<string>();
   private shortMetrics: Map<string, ShortsCounts> = new Map();
   private shortReadyId: string = '';
   private shortPositions: Map<string, number> = new Map();
@@ -419,19 +440,14 @@ struct Index {
         this.hwCapSummary = list.join(' / ');
         const hdrSupported = HdrSupport.screenSupportsVideoHdr();
         AppStorage.setOrCreate('screenSupportsHdr', hdrSupported);
-        hilog.info(0, 'Startup', 'Device caps hw=[%{public}s] hdr=%{public}s sr=%{public}s',
-          this.hwCapSummary, `${hdrSupported}`, `${this.srSupported}`);
+        hilog.info(0, 'Startup', 'Device caps hw=[%{public}s] hdr=%{public}s',
+          this.hwCapSummary, `${hdrSupported}`);
       } catch (_) {
       }
-      // VPE 超分默认关（v2.0.4 产品行为）：native 桥接层已在 VPE 换链窗口期抑制
-      // colorspace hint，修复了开启状态下销毁 VPE 链路触发的 vo 线程 SIGABRT；
-      // 默认仍保持关闭，仅用户在设置中显式打开时启用。
-      const sr = await this.appearance.get('srEnabled', false);
-      this.srEnabled = this.srSupported && sr === true;
       const loginPlayback = await this.appearance.get('loginPlayback', true);
       this.loginPlayback = loginPlayback !== false;
-      const autoTranslate = await this.appearance.get('autoTranslate', true);
-      this.autoTranslate = autoTranslate !== false;
+      const autoTranslate = await this.appearance.get('autoTranslate', false);
+      this.autoTranslate = autoTranslate === true;
       const logRecording = await this.appearance.get('logRecording', false);
       this.logRecording = logRecording === true;
       if (this.logRecording) {
@@ -841,6 +857,9 @@ struct Index {
     }
     this.activeTab = index;
     this.setTabBarHidden(false);
+    if (index === 0) {
+      this.scheduleSabrPrewarm();
+    }
     if (index === 1) {
       this.loadShortsCache();
       if (this.shortsAttached && !this.shortsGeneration) {
@@ -1047,15 +1066,15 @@ struct Index {
   }
 
   private stageAdjacentShort(item: WatchParams, direction: number): boolean {
-    if (direction < 0 && this.shortsPast?.id !== item.id) {
+    if (!ShortsFeedController.needsStaging(item, direction, this.shortsPast?.id, this.shortsStandby?.id)) {
+      return false;
+    }
+    if (direction < 0) {
       this.shortsPast = item;
-      return true;
-    }
-    if (direction > 0 && this.shortsStandby?.id !== item.id) {
+    } else {
       this.shortsStandby = item;
-      return true;
     }
-    return false;
+    return true;
   }
 
   private moveShortDrag(offset: number): void {
@@ -1066,10 +1085,8 @@ struct Index {
     const adjacent = this.shortsHistory[this.shortsIndex + direction];
     if (adjacent) {
       this.stageAdjacentShort(adjacent, direction);
-      this.shortsDragOffset = Math.max(-this.viewportHeight, Math.min(this.viewportHeight, offset));
-    } else {
-      this.shortsDragOffset = Math.sign(offset) * Math.min(64, Math.abs(offset) * 0.22);
     }
+    this.shortsDragOffset = ShortsFeedController.dragOffsetFor(offset, !!adjacent, this.viewportHeight);
   }
 
   private finishShortDrag(offset: number, velocity: number): void {
@@ -1079,9 +1096,7 @@ struct Index {
     const direction = offset > 0 ? -1 : 1;
     const index = this.shortsIndex + direction;
     const adjacent = this.shortsHistory[index];
-    const distance = Math.abs(offset);
-    const flick = distance >= 22 && Math.abs(velocity) >= 700 && Math.sign(velocity) === Math.sign(offset);
-    const commit = distance >= Math.min(140, Math.max(54, this.viewportHeight * 0.20)) || flick;
+    const commit = ShortsFeedController.shouldCommitDrag(offset, velocity, this.viewportHeight);
     if (commit && adjacent) {
       this.shortsDragging = false;
       this.pendingShortAutoplay = false;
@@ -1163,14 +1178,12 @@ struct Index {
   }
 
   private queueShortWarmup(): void {
-    if (!this.shortsSliding && this.watchParams?.shorts && this.watchParams.id === this.shortReadyId) {
-      const mode = AppStorage.get<string>('mseSource');
-      if (mode === 'rolling' || mode === undefined || mode === '') {
-        const next = this.shortsHistory[this.shortsIndex + 1];
-        if (next && next.id !== this.shortsStandby?.id) {
-          this.shortsStandby = next;
-          hilog.info(0, 'Shorts', 'Scheduled next media warmup');
-        }
+    if (ShortsFeedController.warmupEligible(this.watchParams?.shorts === true, this.shortsSliding,
+      this.watchParams?.id ?? '', this.shortReadyId, AppStorage.get<string>('mseSource'))) {
+      const next = this.shortsHistory[this.shortsIndex + 1];
+      if (next && next.id !== this.shortsStandby?.id) {
+        this.shortsStandby = next;
+        hilog.info(0, 'Shorts', 'Scheduled next media warmup');
       }
     }
   }
@@ -1435,6 +1448,7 @@ struct Index {
     this.homeNotice = '';
     this.thumbnails?.warm(snapshot.cards);
     this.prefetchHomeWatchPages();
+    this.scheduleSabrPrewarm();
   }
 
   // 首页卡片 watch 页预取：与 Watch.ets openLink 的新视频 URL 完全一致
@@ -1465,6 +1479,411 @@ struct Index {
         hilog.warn(0x0, 'VideoLink', 'Watch page prefetch failed: %{public}s', err.message ?? String(error));
       }
     }
+  }
+
+  // —— 首页 SABR 预热（预热起播）——
+  // 刷到首页卡片时对首张未预热的视频卡起隐藏 /watch 页（与 Watch openLink 同构：
+  // 同脚本、同 URL），页内播放器自动静音起播发 SABR POST，捕获 UMP init（cas）
+  // 种子 + UA + 时长 + 格式梯子，经 AppStorage('sabrPrewarm') 交接给 Watch；
+  // 点按后 Watch 免等本页 3.4-4s 的种子窗直接开 SABR 会话（VOD 冷开 6.5s→~3s）。
+  // 成本：每卡 ~1-2MB 流量 + 一个隐藏 WebView；未命中回落原路径，零风险。
+
+  /** 预热 WebView 注入脚本：捕获 hook + fragment-probe（rolling/watch-source 模式），
+   *  与 Watch openLink 页同构，使页内播放器自动起播并发 SABR POST。 */
+  private prewarmScripts(): ScriptItem[] {
+    const scripts: ScriptItem[] = [
+      { script: PLAYER_CAPTURE_HOOK_SCRIPT, scriptRules: ['https://www.youtube.com'] }
+    ];
+    const context = this.getUIContext().getHostContext();
+    if (context) {
+      try {
+        const bytes = context.resourceManager.getRawFileContentSync('fragment-probe.js');
+        const flag = 'window.appFileDownload = false;\nglobalThis.appRolling = true;\n' +
+          'globalThis.appWatchSource = true;\n';
+        scripts.push({ script: flag + new util.TextDecoder().decodeToString(bytes),
+          scriptRules: ['https://www.youtube.com'] });
+      } catch (_) {
+        // 原始脚本读取失败时仍保留捕获 hook，种子可捕获、格式梯子缺失由超时兜底。
+      }
+    }
+    return scripts;
+  }
+
+  /** 预热调度：仅在 feed 可见（无在播、首页 tab）、SABR(rolling) 模式下生效；
+   *  取首张未预热的非 shorts 卡；已在预热其它卡时换目标（新 feed 优先）。
+   *  多槽存储（PREWARM_SLOTS 张、5min 过期）+ 完成后自动接续（finishSabrPrewarm），
+   *  停留 feed 时按顺序逐张预热前几张卡，点开任意已预热卡都可命中。 */
+  private scheduleSabrPrewarm(): void {
+    if (AppStorage.get<string>('mseSource') !== 'rolling' ||
+      AppStorage.get<boolean>('videoLinkCacheOnly') === true ||
+      this.watchParams !== undefined || this.activeTab !== 0 || !this.prewarmAttached) {
+      return;
+    }
+    if (this.prewarmSlotsFree() <= 0) {
+      return;
+    }
+    let target = '';
+    for (const card of this.homeCards) {
+      if (card.id && !card.shorts && !this.prewarmDone.has(card.id)) {
+        target = card.id;
+        break;
+      }
+    }
+    if (target.length === 0 || target === this.prewarmId) {
+      return;
+    }
+    if (this.prewarmId.length > 0) {
+      this.cancelSabrPrewarm();
+    }
+    this.prewarmId = target;
+    const generation = ++this.prewarmGeneration;
+    const url = youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + target + '&t=0&appStart=0.000');
+    hilog.info(0x0, 'VideoLink', 'SABR prewarm start id=%{public}s', target);
+    try {
+      this.prewarmWeb.loadUrl(url);
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, 'VideoLink', 'SABR prewarm load failed: %{public}s', err.message ?? String(error));
+      this.prewarmId = '';
+      this.prewarmGeneration++;
+      return;
+    }
+    this.prewarmPollLoop(generation, target, Date.now());
+  }
+
+  /** 统计预热槽位剩余容量：解析伴生 meta 小键（"id|at,..."），过期条目不计。 */
+  private prewarmSlotsFree(): number {
+    const meta = AppStorage.get<string>('sabrPrewarmMeta') ?? '';
+    if (meta.length === 0) {
+      return PREWARM_SLOTS;
+    }
+    const now = Date.now();
+    let live = 0;
+    for (const part of meta.split(',')) {
+      const bar = part.indexOf('|');
+      if (bar <= 0) {
+        continue;
+      }
+      const at = Number(part.substring(bar + 1));
+      if (Number.isFinite(at) && now - at <= PREWARM_TTL_MS) {
+        live++;
+      }
+    }
+    return PREWARM_SLOTS - live;
+  }
+
+  /** 追加一个预热槽位：修剪过期槽、按 id 去重后上限 PREWARM_SLOTS；满则拒绝
+   *  （prewarmSlotsFree 已在调度前把关，此处为并发兜底）。 */
+  private appendPrewarmSlot(payload: SabrPrewarmSeed): boolean {
+    const raw = AppStorage.get<string>('sabrPrewarm') ?? '';
+    let seeds: SabrPrewarmSeed[] = [];
+    if (raw.length > 0) {
+      try {
+        seeds = JSON.parse(raw) as SabrPrewarmSeed[];
+      } catch (_) {
+        seeds = [];
+      }
+    }
+    const now = Date.now();
+    const keep: SabrPrewarmSeed[] = [];
+    for (const slot of seeds) {
+      if (now - slot.at <= PREWARM_TTL_MS && slot.id !== payload.id) {
+        keep.push(slot);
+      }
+    }
+    if (keep.length >= PREWARM_SLOTS) {
+      return false;
+    }
+    keep.push(payload);
+    const metaParts: string[] = [];
+    for (const slot of keep) {
+      metaParts.push(slot.id + '|' + String(slot.at));
+    }
+    AppStorage.setOrCreate<string>('sabrPrewarm', JSON.stringify(keep));
+    AppStorage.setOrCreate<string>('sabrPrewarmMeta', metaParts.join(','));
+    return true;
+  }
+
+  /** 作废在途预热：轮询代际失效 + 置空导航释放页面。 */
+  private cancelSabrPrewarm(): void {
+    this.prewarmGeneration++;
+    this.prewarmId = '';
+    try {
+      this.prewarmWeb.loadUrl('about:blank');
+    } catch (_) {
+    }
+  }
+
+  /** 预热轮询：与 Watch captureSabrSeed 接受逻辑同构。归属判定 = 格式梯子
+   *  （种子/cont 内 itag+lastModified 命中页内格式集）或 skey 内嵌视频 id
+   *  （r37 实证本环境 UMP 会话键不透明，skey 匹配几乎不命中，梯子匹配才是
+   *  主要归属证据，故每 tick 先读 READ_PLAYER 格式集再判归属）；归属命中的
+   *  cas 立即收下；3s strict 窗后以归属 cont 合成 init（Pattern-B）或收下
+   *  零证据兜底 init（仅当页主内容在播且无贴片，防广告 SSAI init 混入）。
+   *  直播卡 2.5-8s 窗内探测 ytInitialPlayerResponse 提前放弃；22s 超时放弃。
+   *  种子+格式集就绪即交接并收尾，统一置 about:blank 释放页面与带宽。 */
+  private async prewarmPollLoop(generation: number, id: string, startedAt: number): Promise<void> {
+    const reqExpr = '(function(){var a=window.__appDlUmpReqs||[];return JSON.stringify(a)})()';
+    const liveExpr = '(function(){var d=globalThis.ytInitialPlayerResponse&&' +
+      'globalThis.ytInitialPlayerResponse.videoDetails;return d?String(!!d.isLiveContent):"na"})()';
+    const strictAt = startedAt + 3000;
+    const capDiagged: Set<string> = new Set<string>();
+    const verdict = new Map<string, number>();
+    const synthTriedUrls: Set<string> = new Set<string>();
+    let seedUrl = '';
+    let seedB64 = '';
+    let seedVia = '';
+    let synthContUrl = '';
+    let synthContB64 = '';
+    let stalePageLogged = false;
+    let formats: StreamVideoFormat[] = [];
+    let formatsReady = false;
+    let durMs = 0;
+    while (generation === this.prewarmGeneration && Date.now() - startedAt < 22000) {
+      try {
+        const elapsed = Date.now() - startedAt;
+        // 脏归属防线（r40 实证 yYC 换目标后 142ms 即“捕获”——loadUrl 未完成时
+        // 页内仍是旧 watch 页，旧 __appDlUmpReqs 与旧格式集互相梯子命中，旧 cas
+        // 被错存到新目标 id 下）：每 tick 先验 location.href，新页 watch?v=id
+        // 未就位则整 tick 跳过（格式采纳/归属分类/直播探测全部延后）。
+        const hrefReply = await Promise.race([
+          this.prewarmWeb.runJavaScript('location.href'),
+          new Promise<string>((resolveFn: (value: string) => void) => {
+            setTimeout(() => {
+              resolveFn('');
+            }, 3000);
+          })
+        ]).catch(() => '');
+        const href = hrefReply.startsWith('"') ? JSON.parse(hrefReply) as string : hrefReply;
+        if (href.indexOf('watch?v=' + id) < 0) {
+          if (!stalePageLogged) {
+            stalePageLogged = true;
+            hilog.info(0x0, 'VideoLink', 'SABR prewarm stale page wait id=%{public}s href=%{public}s',
+              id, href.length > 90 ? href.substring(0, 90) : href);
+          }
+          await new Promise<void>(resolve => {
+            setTimeout(resolve, 500);
+          });
+          continue;
+        }
+        if (stalePageLogged) {
+          stalePageLogged = false;
+          hilog.info(0x0, 'VideoLink', 'SABR prewarm page ready id=%{public}s at %{public}dms', id, elapsed);
+        }
+        if (seedUrl.length === 0 && elapsed >= 2500 && elapsed <= 8000) {
+          const liveReply = await Promise.race([
+            this.prewarmWeb.runJavaScript(liveExpr),
+            new Promise<string>((resolveFn: (value: string) => void) => {
+              setTimeout(() => {
+                resolveFn('');
+              }, 3000);
+            })
+          ]).catch(() => '');
+          const live = liveReply.startsWith('"') ? JSON.parse(liveReply) as string : liveReply;
+          if (live === 'true') {
+            hilog.info(0x0, 'VideoLink', 'SABR prewarm live card; skip id=%{public}s', id);
+            this.finishSabrPrewarm(generation, id);
+            return;
+          }
+        }
+        const playerReply = await Promise.race([
+          this.prewarmWeb.runJavaScript(READ_PLAYER),
+          new Promise<string>((resolveFn: (value: string) => void) => {
+            setTimeout(() => {
+              resolveFn('');
+            }, 3000);
+          })
+        ]).catch(() => '');
+        const sample = playerReply.length > 0 ? decodePlayer(playerReply) : undefined;
+        if (sample !== undefined) {
+          if (sample.videoFormats !== undefined && sample.videoFormats.length > 0) {
+            formats = sample.videoFormats;
+            formatsReady = true;
+          }
+          if (sample.duration > 0) {
+            durMs = Math.round(sample.duration * 1000);
+          }
+        }
+        const mainPlaying = sample !== undefined && sample.state === 1 &&
+          !sample.adInfo && sample.seconds > 0.3;
+        let lmBlind = true;
+        for (const vf of formats) {
+          if (vf.lastModified.length > 0) {
+            lmBlind = false;
+            break;
+          }
+        }
+        if (seedUrl.length === 0) {
+          const reply = await Promise.race([
+            this.prewarmWeb.runJavaScript(reqExpr),
+            new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
+              setTimeout(() => {
+                reject(new Error('eval timeout'));
+              }, 3000);
+            })
+          ]).catch(() => '');
+          const body = reply.startsWith('"') ? JSON.parse(reply) as string : reply;
+          if (body.startsWith('[')) {
+            const caps = JSON.parse(body) as PrewarmUmpCapture[];
+            let fallbackUrl = '';
+            let fallbackB64 = '';
+            for (let i = caps.length - 1; i >= 0; i--) {
+              const capUrl = caps[i].u ?? '';
+              const capB64 = caps[i].b ?? '';
+              if (capUrl.length === 0 || capB64.length === 0) {
+                continue;
+              }
+              const decoded = sabrDecodeSeed(capB64);
+              const rawCap = decoded ?? umpBodyBytes(capB64);
+              if (rawCap === undefined) {
+                continue;
+              }
+              const sKey = umpSessionKey(capUrl);
+              const fmts = sabrSeedFormats(rawCap);
+              if (!capDiagged.has(capUrl)) {
+                capDiagged.add(capUrl);
+                const fmtParts: string[] = [];
+                for (let fi = 0; fi < fmts.length && fi < 6; fi++) {
+                  fmtParts.push(`${fmts[fi].itag}:` +
+                    (fmts[fi].lastModified.length > 0 ? fmts[fi].lastModified.slice(-4) : 'x'));
+                }
+                hilog.info(0x0, 'VideoLink',
+                  'SABR prewarm cap diag: skey=%{public}s kind=%{public}s fmts=%{public}s b=%{public}d t=%{public}dms',
+                  sKey, decoded !== undefined ? 'cas' : 'cont',
+                  fmtParts.length > 0 ? fmtParts.join(',') : '-',
+                  capB64.length, elapsed);
+              }
+              let matched = false;
+              for (const f of fmts) {
+                if (f.lastModified.length === 0) {
+                  continue;
+                }
+                if (formats.find((vf: StreamVideoFormat) =>
+                  vf.itag === f.itag && vf.lastModified === f.lastModified)) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (!matched && sKey.length > 0 && (sKey === id || sKey.startsWith(id + '.'))) {
+                matched = true;
+              }
+              if (sKey.length > 0) {
+                if (matched) {
+                  verdict.set(sKey, 1);
+                } else if (fmts.length > 0 && verdict.get(sKey) !== 1) {
+                  verdict.set(sKey, -1);
+                }
+              }
+              if (decoded === undefined) {
+                // continuation：归属命中（梯子或 skey）才可作合成候选；倒序遍历
+                // 保留最旧一条（与 captureSabrSeed 的候选选择一致）。
+                if (matched && !synthTriedUrls.has(capUrl)) {
+                  synthContUrl = capUrl;
+                  synthContB64 = capB64;
+                }
+                continue;
+              }
+              if (matched) {
+                seedUrl = capUrl;
+                seedB64 = capB64;
+                seedVia = 'ladder';
+                break;
+              }
+              if (sKey.length > 0 && verdict.get(sKey) === 1) {
+                seedUrl = capUrl;
+                seedB64 = capB64;
+                seedVia = 'session';
+                break;
+              }
+              // 零证据（空梯子）或 lmBlind 的未归属 init 才可兜底；倒序遍历保留
+              // 最旧一条（最新捕获更可能是预加载/广告）。
+              if (fmts.length === 0 || lmBlind) {
+                fallbackUrl = capUrl;
+                fallbackB64 = capB64;
+              }
+            }
+            // Pattern-B 合成：strict 窗后以归属 cont 合成 init（产出含 cas 可被
+            // sabrDecodeSeed 解码）；缺 uconf/ctx 记入已试集合，等下一条归属 cont。
+            if (seedUrl.length === 0 && synthContUrl.length > 0 && Date.now() >= strictAt) {
+              const contRaw = umpBodyBytes(synthContB64);
+              const synthSeed = contRaw !== undefined ? sabrSynthSeedFromCont(contRaw) : undefined;
+              const triedUrl = synthContUrl;
+              synthContUrl = '';
+              synthContB64 = '';
+              if (synthSeed !== undefined) {
+                seedUrl = triedUrl;
+                seedB64 = new util.Base64Helper().encodeToStringSync(synthSeed);
+                seedVia = 'synth';
+                hilog.info(0x0, 'VideoLink', 'SABR prewarm synth seed id=%{public}s ageMs=%{public}d',
+                  id, Date.now() - startedAt);
+              } else {
+                synthTriedUrls.add(triedUrl);
+              }
+            }
+            // 零证据兜底：strict 窗后且页主内容在播（无贴片）才收，防广告 SSAI
+            // init 混入；起播失败由 Watch 回落本页捕获（attempt 2）兜底。
+            if (seedUrl.length === 0 && fallbackUrl.length > 0 && Date.now() >= strictAt &&
+              mainPlaying) {
+              seedUrl = fallbackUrl;
+              seedB64 = fallbackB64;
+              seedVia = lmBlind ? 'blind' : 'fallback';
+              hilog.info(0x0, 'VideoLink',
+                'SABR prewarm fallback seed id=%{public}s via=%{public}s ageMs=%{public}d',
+                id, seedVia, Date.now() - startedAt);
+            }
+          }
+        }
+        if (seedUrl.length > 0 && formatsReady) {
+          const uaReply = await Promise.race([
+            this.prewarmWeb.runJavaScript('navigator.userAgent'),
+            new Promise<string>((resolveFn: (value: string) => void) => {
+              setTimeout(() => {
+                resolveFn('');
+              }, 3000);
+            })
+          ]).catch(() => '');
+          const ua = (uaReply.startsWith('"') ? JSON.parse(uaReply) as string : uaReply).trim();
+          const payload: SabrPrewarmSeed = {
+            id: id, url: seedUrl, b: seedB64, ua: ua, durMs: durMs,
+            formats: formats, at: Date.now()
+          };
+          const stored = this.appendPrewarmSlot(payload);
+          hilog.info(0x0, 'VideoLink',
+            'SABR prewarm captured id=%{public}s via=%{public}s stored=%{public}s slotsFree=%{public}d formats=%{public}d durMs=%{public}d ageMs=%{public}d b=%{public}d head=%{public}s tail=%{public}s',
+            id, seedVia, `${stored}`, this.prewarmSlotsFree(), formats.length, durMs,
+            Date.now() - startedAt, seedB64.length,
+            seedB64.slice(0, 24), seedB64.slice(Math.max(0, seedB64.length - 24)));
+          this.finishSabrPrewarm(generation, id);
+          return;
+        }
+      } catch (_) {
+      }
+      await new Promise<void>(resolve => {
+        setTimeout(resolve, 500);
+      });
+    }
+    if (generation === this.prewarmGeneration) {
+      hilog.info(0x0, 'VideoLink', 'SABR prewarm gave up id=%{public}s', id);
+      this.finishSabrPrewarm(generation, id);
+    }
+  }
+
+  /** 预热收尾：作废轮询代际、记已完成（不重试同 id）、置空导航释放页面与带宽；
+   *  600ms 后自动调度下一张未完成卡（槽位未满时），停留 feed 期间连续预热。 */
+  private finishSabrPrewarm(generation: number, id: string): void {
+    if (generation !== this.prewarmGeneration) {
+      return;
+    }
+    this.prewarmGeneration++;
+    this.prewarmId = '';
+    this.prewarmDone.add(id);
+    try {
+      this.prewarmWeb.loadUrl('about:blank');
+    } catch (_) {
+    }
+    setTimeout(() => {
+      this.scheduleSabrPrewarm();
+    }, 600);
   }
 
   private async pickChip(label: string): Promise<void> {
@@ -1541,6 +1960,7 @@ struct Index {
   private recreateHomeWeb(): void {
     this.homeReady = false;
     this.homeDocumentReady = false;
+    this.homePrewarmed = false;
     this.homeWeb = new webview.WebviewController();
     this.homeWebRevision++;
     this.homeBooted = true;
@@ -1550,12 +1970,137 @@ struct Index {
     const generation = ++this.homeGeneration;
     this.stopChipTimer();
     this.homeRefreshing = true;
-    this.resetHomeSource();
     this.homeNotice = '';
-    this.homeFallback = false;
     this.chipAppliedAt = 0;
+    // 批5：默认首页下拉走原生 /browse 推进（每次拿未看过的下一批）；
+    // 其余场景（选中分类 chip、兜底频道、web 未就绪、空列表、原生在途）沿用隐藏页重读。
+    if (this.homeKey === HOME_DEFAULT && !this.requestedChip && !this.homeFallback &&
+      this.homeReady && this.homeDocumentReady && this.homeCards.length > 0 && !this.homeNativeFeedBusy) {
+      this.refreshHomeViaNative(generation);
+      return;
+    }
+    hilog.info(0, 'HomeFeed',
+      'Legacy refresh dispatched gen=%{public}d key=%{public}s chip=%{public}s fallback=%{public}s ready=%{public}s doc=%{public}s cards=%{public}d busy=%{public}s',
+      generation, this.homeKey, this.requestedChip, String(this.homeFallback), String(this.homeReady),
+      String(this.homeDocumentReady), this.homeCards.length, String(this.homeNativeFeedBusy));
+    this.startLegacyHomeRefresh(generation);
+  }
+
+  /** 旧刷新链路：重建隐藏首页页 + 轮询读 DOM（原生路径的兜底与冷启动初始加载）。 */
+  private startLegacyHomeRefresh(generation: number): void {
+    this.resetHomeSource();
+    this.homeFallback = false;
     this.recreateHomeWeb();
     this.scheduleHome(generation, 0, 700);
+  }
+
+  /** 批5：预热——首页初始加载成功后主动滚动隐藏页一次，提前触发页面自身的
+   *  首次续传加载（实测冷启动后第一次下拉时续传尚未完成，会误报"没有新内容"）。
+   *  页面续传就位后用户首次下拉即可立即收割。续传元素未就绪时静默重试。 */
+  private prewarmHomeFeed(round: number): void {
+    if (round >= 5) {
+      return;
+    }
+    this.homeWeb.runJavaScript(ADVANCE_HOME_FEED).then((advanced: string) => {
+      hilog.info(0, 'HomeFeed', 'Native prewarm round=%{public}d advanced=%{public}s', round, advanced);
+      if (advanced !== 'true') {
+        setTimeout(() => this.prewarmHomeFeed(round + 1), 2000);
+      }
+    }).catch(() => {
+      // 预热失败不影响主流程，首次下拉时刷新流程会自行滚动。
+    });
+  }
+
+  /** 批5：homeWeb 页内滚动收割刷新——驱动隐藏页自身的无限滚动
+   *  （ADVANCE_HOME_FEED，与 moreHome 同一已验证机制），READ_HOME_CARDS
+   *  读 DOM 收割新出现的卡片置顶。手动 POST /browse continuation 实测
+   *  （未登录、带页面原样 INNERTUBE_CONTEXT）持续返回空响应，已放弃；
+   *  页面自身 JS 的滚动加载走的内部链路可用。任一环节失败回退
+   *  startLegacyHomeRefresh，旧链路保持可用。 */
+  private async refreshHomeViaNative(generation: number): Promise<void> {
+    this.homeNativeFeedBusy = true;
+    hilog.info(0, 'HomeFeed', 'Native refresh start gen=%{public}d', generation);
+    try {
+      const cacheKey = this.localizedCacheKey(HOME_DEFAULT);
+      const previous = await this.homeCache?.read(cacheKey).catch(() => undefined);
+      if (generation !== this.homeGeneration) {
+        return;
+      }
+      const seen = new Set<string>();
+      for (const card of previous ? previous.cards : this.homeCards) {
+        seen.add(card.id);
+      }
+      const fresh: HomeCard[] = [];
+      let advanced = false;
+      for (let attempt = 0; attempt < 7 && fresh.length < 6 && generation === this.homeGeneration; attempt++) {
+        if (attempt % 3 === 0) {
+          const result = await this.homeWeb.runJavaScript(ADVANCE_HOME_FEED).catch(() => 'false');
+          if (generation !== this.homeGeneration) {
+            return;
+          }
+          advanced = advanced || result === 'true';
+        }
+        await new Promise<void>(resolve => { setTimeout(resolve, 650); });
+        if (generation !== this.homeGeneration) {
+          return;
+        }
+        const loaded = decodeHomeCards(await this.homeWeb.runJavaScript(READ_HOME_CARDS));
+        if (generation !== this.homeGeneration) {
+          return;
+        }
+        for (const card of loaded) {
+          if (!seen.has(card.id)) {
+            seen.add(card.id);
+            fresh.push(card);
+          }
+        }
+        hilog.info(0, 'HomeFeed', 'Native scroll attempt=%{public}d loaded=%{public}d fresh=%{public}d',
+          attempt, loaded.length, fresh.length);
+      }
+      if (generation !== this.homeGeneration) {
+        return;
+      }
+      if (!fresh.length) {
+        hilog.warn(0, 'HomeFeed', 'Native refresh finished with no new cards advanced=%{public}s',
+          String(advanced));
+        this.finishHome(tr('暂时没有新的推荐，请稍后再试。', this.uiLocale));
+        return;
+      }
+      const prior = previous ? previous.cards : this.homeCards;
+      const freshIds = new Set<string>(fresh.map((card: HomeCard): string => card.id));
+      const snapshot: HomeSnapshot = {
+        cards: fresh.concat(prior.filter((card: HomeCard): boolean => !freshIds.has(card.id))).slice(0, 150),
+        labels: previous && previous.labels.length > 0 ? previous.labels :
+          this.chips.map((chip: FeedChip): string => chip.label),
+        officialChannel: previous ? previous.officialChannel : false
+      };
+      let displayed = snapshot;
+      try {
+        await this.homeCache?.replace(cacheKey, snapshot);
+        displayed = await this.homeCache?.read(cacheKey) ?? snapshot;
+      } catch (_) {
+        // 缓存不可用时不影响已取到的内容展示。
+      }
+      if (generation !== this.homeGeneration) {
+        return;
+      }
+      this.homeSourceKey = HOME_DEFAULT;
+      this.exhaustedHome = false;
+      this.retryMore = false;
+      this.showHome(displayed);
+      this.finishHome();
+      hilog.info(0, 'HomeFeed', 'Native refresh done fresh=%{public}d total=%{public}d',
+        fresh.length, displayed.cards.length);
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0, 'HomeFeed', 'Native refresh failed: %{public}s; fallback to legacy',
+        err.message ?? String(error));
+      if (generation === this.homeGeneration) {
+        this.startLegacyHomeRefresh(generation);
+      }
+    } finally {
+      this.homeNativeFeedBusy = false;
+    }
   }
 
   private scheduleHome(generation: number, attempt: number, delay: number): void {
@@ -1632,6 +2177,10 @@ struct Index {
           this.homeSourceKey = key;
           this.showHome(displayed);
           this.finishHome();
+          if (key === HOME_DEFAULT && !this.requestedChip && !this.homeFallback && !this.homePrewarmed) {
+            this.homePrewarmed = true;
+            this.prewarmHomeFeed(0);
+          }
           return;
         }
         if (!this.homeFallback && !this.requestedChip && attempt >= 3) {
@@ -1720,10 +2269,19 @@ struct Index {
       this.loadShorts();
       return;
     }
-    this.presentWatch({ id: card.id, title: card.title, kids: false });
+    this.presentWatch({ id: card.id, title: card.title, kids: false, views: card.stats });
   }
 
   private presentWatch(params: WatchParams): void {
+    // 用户已明确想看某视频：记为已预热（不再回头预热已看过的卡）。仅当打开的
+    // 正是在途预热目标时才作废预热（本页即将自行捕获，避免同视频双下载）；打开
+    // 其它视频不打断——r37 实证全量取消会让首卡预热被反复作废重启、永不完成。
+    if (params.id.length > 0) {
+      this.prewarmDone.add(params.id);
+    }
+    if (this.prewarmId.length > 0 && params.id === this.prewarmId) {
+      this.cancelSabrPrewarm();
+    }
     if (this.watchParams?.id !== params.id || this.watchParams?.localPath !== params.localPath) {
       this.watchAspect = params.shorts ? 9 / 16 : 16 / 9;
       this.watchSystemPip = false;
@@ -1755,6 +2313,12 @@ struct Index {
     if (wasShort && this.activeTab === 1) {
       this.prefetchShorts(this.shortsGeneration);
     }
+    // 关播回 feed：延迟调度预热。延迟让可能的紧随导航（如首页点 shorts 卡先
+    // closeWatch 再 showShort）先落定，scheduleSabrPrewarm 内部的 watchParams/
+    // activeTab 门控届时已能正确让位。
+    setTimeout(() => {
+      this.scheduleSabrPrewarm();
+    }, 600);
   }
 
   private playerItems(): WatchParams[] {
@@ -1829,6 +2393,35 @@ struct Index {
   private openNativeSignIn(): void {
     this.loginWeb = new webview.WebviewController();
     this.appearanceRoutes.pushPathByName(LOGIN_ROUTE, undefined);
+  }
+
+  /** 退出登录确认：清空 ArkWeb cookie store（含 accounts.google.com 会话）。 */
+  private confirmNativeSignOut(): void {
+    this.getUIContext().showAlertDialog({
+      title: tr('退出登录', this.uiLocale),
+      message: tr('将清除 YouTube 登录 Cookie，需要重新登录。', this.uiLocale),
+      primaryButton: {
+        value: tr('取消', this.uiLocale),
+        action: () => {}
+      },
+      secondaryButton: {
+        value: tr('退出', this.uiLocale),
+        fontColor: Color.Red,
+        action: () => this.nativeSignOut()
+      }
+    });
+  }
+
+  private async nativeSignOut(): Promise<void> {
+    try {
+      await webview.WebCookieManager.clearAllCookies();
+      this.profileDetails = undefined;
+      this.loginRevision++;
+      this.appearanceRoutes.pop();
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, 'LoginPage', 'sign out failed: %{public}s', err.message ?? String(error));
+    }
   }
 
   private async readDownloads(): Promise<void> {
@@ -2153,9 +2746,13 @@ struct Index {
           if (this.profileDetails?.subtitle) {
             Text(this.profileDetails.subtitle).fontSize(14).fontColor(MUTED)
           }
-          if (!this.profileDetails?.signedIn) {
+          if (this.profileDetails?.signedIn) {
+            Button(tr('重新登录', this.uiLocale)).onClick(() => this.openNativeSignIn())
+          } else {
             Button(tr('登录', this.uiLocale)).onClick(() => this.openNativeSignIn())
           }
+          Button(tr('退出登录', this.uiLocale), { type: ButtonType.Normal }).backgroundColor(Color.Transparent)
+            .fontColor($r('app.color.settings_chevron')).onClick(() => this.confirmNativeSignOut())
         }.width('100%').padding(20).alignItems(HorizontalAlign.Start)
       }.title(tr('个人详情', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
     } else if (name === LOCALE_ROUTE) {
@@ -2232,33 +2829,6 @@ struct Index {
                   this.storeSetting('hwdecEnabled', enabled);
                 })
             }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
-            Row({ space: 10 }) {
-              Column({ space: 4 }) {
-                Text(tr('视频超分', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                if (this.srSupported) {
-                  Text(tr('华为视频细节增强，仅部分华为机型支持；HDR 视频自动停用。', this.uiLocale))
-                    .fontSize(13).fontColor(MUTED)
-                } else {
-                  Text(tr('当前设备不支持超分，播放使用直连渲染。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              if (this.srSupported) {
-                Toggle({ type: ToggleType.Switch, isOn: this.srEnabled }).selectedColor(this.accent)
-                  .accessibilityText(tr('视频超分', this.uiLocale)).onChange((enabled: boolean) => {
-                    this.srEnabled = enabled;
-                    this.storeSetting('srEnabled', enabled);
-                  })
-              } else {
-                Text(tr('不支持', this.uiLocale)).fontSize(12).fontColor(MUTED)
-                  .borderRadius(10).border({ width: 1, color: MUTED })
-                  .padding({ left: 10, right: 10, top: 3, bottom: 3 })
-              }
-            }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
-              .onClick(() => {
-                if (!this.srSupported) {
-                  this.toast(tr('当前设备不支持超分', this.uiLocale));
-                }
-              })
             Text(tr('登录态用于播放', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold)
               .fontColor(INK).margin({ top: 10 })
             Text(tr('秒开速度 vs 绕过风控', this.uiLocale)).fontSize(13).fontColor(MUTED)
@@ -2609,6 +3179,19 @@ struct Index {
       .onClick(() => this.openBrowse(path, tr(title, this.uiLocale)))
   }
 
+  @Builder
+  mineActionRow(title: string, symbol: Resource, action: () => void) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: 10 }) {
+        Stack() {
+          SymbolGlyph(symbol).fontSize(26).fontColor([Color.White])
+        }.width(31).height(31).backgroundColor(this.accent).borderRadius(16)
+        Text(tr(title, this.uiLocale)).fontSize(15).fontColor(INK).layoutWeight(1).maxLines(1)
+      }.width('100%').padding({ left: 12, right: 14 })
+    }.width('100%').height(49).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(tr(title, this.uiLocale)).onClick(action)
+  }
+
   private onAutoTranslateSettingChanged(): void {
     this.storeSetting('autoTranslate', this.autoTranslate);
   }
@@ -2811,7 +3394,14 @@ struct Index {
   @Builder
   mineSettings() {
     Column({ space: 8 }) {
-      Text(tr('本地', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12 })
+      Text(tr('账号', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12 })
+      Column() {
+        this.mineActionRow('重新登录', $r('sys.symbol.person'), () => this.openNativeSignIn())
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
+        this.mineActionRow('退出登录', $r('sys.symbol.xmark'), () => this.confirmNativeSignOut())
+      }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      Text(tr('本地', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
       Column() {
         this.mineLocalRow('历史记录', $r('sys.symbol.clock'), HISTORY_ROUTE)
         Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
@@ -3150,6 +3740,22 @@ struct Index {
             this.shortsWeb.setAudioMuted(true);
             this.loadShorts();
             this.prefetchHomeWatchPages();
+          })
+          .width('100%').height('100%').opacity(0)
+          .hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
+      }
+      if (this.homeCards.length > 0) {
+        Web({ src: '', controller: this.prewarmWeb })
+          .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+          .enableWebAVSession(false)
+          .javaScriptOnDocumentStart(this.prewarmScripts())
+          .onControllerAttached(() => {
+            this.prewarmAttached = true;
+            try {
+              this.prewarmWeb.setAudioMuted(true);
+            } catch (_) {
+            }
+            this.scheduleSabrPrewarm();
           })
           .width('100%').height('100%').opacity(0)
           .hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')

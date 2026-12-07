@@ -5,13 +5,15 @@
         "name": "default",
         "type": "HarmonyOS",
         "material": {
-          "certpath": "C:\\Users\\LIU\\certs_release\\release_tudoupi.cer",
-          "keyAlias": "tudoupi",
-          "keyPassword": "0000001CC5B3445311BEE3CC39E5A03B710DAB5B391C6C627A47337FADD9F279B691433139E06A7ED3747E5E",
-          "profile": "C:\\Users\\LIU\\certs_release\\release_tudoupi.p7b",
+          // debug 证书：真机 hdc 直装被设备信任（release 证书直装报 9568322
+          // 「不受信任的应用来源」，只能走手动上传安装流程）。
+          "certpath": "C:\\Users\\LIU\\.ohos\\config\\default_Tudoupi_DSAGZbQ1SlM997rsuC60OIuTmB-q9fcjHevmYbw_LHI=.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "00000019C8F99EC7C7A8AE0E4ECDDBEC145C364A64C6172E5A869E84C159B6B18372882F7CE4DEB163",
+          "profile": "C:\\Users\\LIU\\.ohos\\config\\default_Tudoupi_DSAGZbQ1SlM997rsuC60OIuTmB-q9fcjHevmYbw_LHI=.p7b",
           "signAlg": "SHA256withECDSA",
-          "storeFile": "C:\\Users\\LIU\\certs_release\\tudoupi.p12",
-          "storePassword": "0000001CC5B3445311BEE3CC39E5A03B710DAB5B391C6C627A47337FADD9F279B691433139E06A7ED3747E5E"
+          "storeFile": "C:\\Users\\LIU\\.ohos\\config\\default_Tudoupi_DSAGZbQ1SlM997rsuC60OIuTmB-q9fcjHevmYbw_LHI=.p12",
+          "storePassword": "00000019BED64D281261B88A02B9C09CC260C2903F9C0C5B7AE15878A0F21C32CC1B1C662FC16AAEE5"
         }
       }
     ],

@@ -6,6 +6,7 @@ import { hilog, initAppHilog, startAppHilogRecording } from './utils/AppHilog';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
 import { NetworkProxyConfig } from './network/NetworkProxyConfig';
 import { SubtitleLlmConfig } from './player/SubtitleLlmConfig';
+import { clearShortsMediaCache } from './player/ShortsMediaCache';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
@@ -33,6 +34,7 @@ export default class EntryAbility extends UIAbility {
     webview.WebviewController.initializeWebEngine();
     this.initNetworkProxy();
     SubtitleLlmConfig.init(this.context);
+    clearShortsMediaCache(this.context.cacheDir);
   }
 
   /** 启动早期读取“记录日志”偏好，保证冷启动日志也能被记录。 */

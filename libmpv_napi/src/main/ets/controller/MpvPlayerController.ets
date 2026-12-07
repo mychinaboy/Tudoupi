@@ -88,14 +88,6 @@ export class MpvPlayerController {
   }
 
   /**
-   * Enable/disable the Huawei video super-resolution chain (VPE detail
-   * enhancer). Unsupported devices keep the direct render path.
-   */
-  setSuperResolutionEnabled(enabled: boolean): void {
-    nativeModule.setSuperResolutionEnabled(this.playerId, enabled);
-  }
-
-  /**
    * Install a process-wide native diagnostics log listener (black-screen
    * diagnosis): native pipeline events arrive as plain text lines on the JS
    * thread. Pass undefined to detach.

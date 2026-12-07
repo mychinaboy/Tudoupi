@@ -59,7 +59,6 @@ add_library(mpv_napi MODULE
     media_info_napi.cpp
     mux_napi.cpp
     hwdec_probe.cpp
-    vpe_super_resolution.cpp
     stream/native_http_transport.cpp
     stream/load_control.cpp
     stream/direct_range_stream.cpp

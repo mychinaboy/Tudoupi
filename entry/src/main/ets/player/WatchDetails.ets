@@ -20,6 +20,8 @@ export interface WatchDetails {
   channel: string;
   channelAvatar: string;
   channelPath: string;
+  /** UP 主订阅数文案（如 "21.5m subscribers"），空串 = 未知。 */
+  subscriberCount: string;
   description: string;
   subscribed: boolean;
   disliked: boolean;
@@ -133,8 +135,25 @@ export function readWatchDetails(id: string): string {
       label(document.querySelector('ytd-comments-entry-point-header-renderer #comment-count, ' +
         'ytd-comments-entry-point-header-renderer #count'));
     const owner = document.querySelector('ytd-watch-metadata ytd-video-owner-renderer');
-    const initialOwner = window.ytInitialData?.contents?.twoColumnWatchNextResults?.results?.results?.contents
-      ?.find(row => row.videoSecondaryInfoRenderer?.owner)?.videoSecondaryInfoRenderer?.owner?.videoOwnerRenderer;
+    const secondaryRow = window.ytInitialData?.contents?.twoColumnWatchNextResults?.results?.results?.contents
+      ?.find(row => row?.videoSecondaryInfoRenderer)?.videoSecondaryInfoRenderer;
+    const initialOwner = secondaryRow?.owner?.videoOwnerRenderer;
+    const textOf = node => node?.simpleText
+      || (node?.runs || []).map(run => run?.text || '').join('')
+      || node?.accessibility?.accessibilityData?.label || '';
+    let subscriberCount = textOf(initialOwner?.subscriberCountText);
+    if (!subscriberCount) {
+      // 合作视频：订阅数在频道切换 dialog 的首个条目副标题（"@handle • 21.5m subscribers"，含 bidi 控制符）。
+      const dialogSubtitle = (initialOwner?.navigationEndpoint?.showDialogCommand?.panelLoadingStrategy
+        ?.inlineContent?.dialogViewModel?.customContent?.listViewModel?.listItems || [])
+        .map(item => item?.listItemViewModel?.subtitle?.content || '').find(Boolean) || '';
+      const clean = dialogSubtitle.replace(/[\\u200e\\u200f\\u2066-\\u2069]/g, '');
+      const part = clean.split(/[•·]/).map(piece => piece.trim())
+        .find(piece => /[0-9]/.test(piece) && !piece.startsWith('@') && /subscri|订阅|訂閱/i.test(piece));
+      if (part) subscriberCount = part;
+    }
+    // ytInitialData 里的订阅按钮态由服务端按登录态渲染，先于 DOM 水合即可读，已订阅免等按钮出现。
+    const serverSubscribed = secondaryRow?.subscribeButton?.subscribeButtonRenderer?.subscribed;
     const publishedAvatar = [...(initialOwner?.thumbnail?.thumbnails || [])]
       .reverse().map(thumb => avatar({src: thumb.url})).find(Boolean) || '';
     const ownerLink = owner?.querySelector('#channel-name a, a[href^="/@"], a[href^="/channel/"]')?.href;
@@ -152,11 +171,12 @@ export function readWatchDetails(id: string): string {
       related,
       channelAvatar: ownerImage,
       channelPath: ownerPath,
+      subscriberCount: subscriberCount,
+      subscribed: typeof serverSubscribed === 'boolean' ? serverSubscribed : Boolean(subscribed),
       description: label(document.querySelector('ytd-watch-metadata #description-inline-expander #expanded '
         + 'yt-attributed-string, ytd-watch-metadata #description-inline-expander #description, '
         + 'ytd-watch-metadata #description-inline-expander #snippet yt-attributed-string'), 6000)
         || (window.ytInitialPlayerResponse?.videoDetails?.shortDescription || '').slice(0, 6000),
-      subscribed: Boolean(subscribed),
       disliked: dislike?.getAttribute('aria-pressed') === 'true',
       liveChat: Boolean(document.querySelector('ytd-live-chat-frame:not([hidden])')),
       channel: label(document.querySelector('ytd-watch-metadata ytd-video-owner-renderer #channel-name')),
@@ -185,9 +205,37 @@ export function requestWatchComments(id: string): string {
   `);
 }
 
+/**
+ * 评论区加载失败时的现场取证脚本：页面 URL/readyState、评论容器与 header 是否存在、
+ * 已渲染 thread 数、占位提示文案、评论数、登录态。ArkTS 侧在评论区空结果放弃时
+ * 执行并写日志，用于区分"页面未就绪/不在 watch URL"、"评论区 DOM 结构变更"、
+ * "未登录/被移除"等失败原因。空串返回 = 页面不在目标 watch URL（watchScript 守卫）。
+ */
+export function readCommentsDiag(id: string): string {
+  return watchScript(id, `
+    const comments = document.querySelector('ytd-watch-flexy ytd-comments#comments');
+    const header = comments?.querySelector('ytd-comments-header-renderer');
+    return JSON.stringify({
+      url: location.pathname + location.search,
+      readyState: document.readyState,
+      hasComments: Boolean(comments),
+      hasHeader: Boolean(header),
+      threads: (comments?.querySelectorAll('ytd-comment-thread-renderer').length || 0),
+      pageThreads: (document.querySelectorAll('ytd-comment-thread-renderer').length || 0),
+      notice: label(comments?.querySelector('ytd-message-renderer #message, ytd-message-renderer #text'), 80),
+      count: label(header?.querySelector('#count'), 30)
+        || label(document.querySelector('ytd-comments-entry-point-header-renderer #comment-count, '
+          + 'ytd-comments-entry-point-header-renderer #count'), 30),
+      signedIn: window.ytcfg?.get?.('LOGGED_IN') === true
+    });
+  `);
+}
+
 export interface WatchCommentsPage {
   comments: WebComment[];
   hasMore: boolean;
+  /** 去 web M1：原生 Innertube 评论 continuation 的下一页 token（Web 流不写此字段）。 */
+  nextToken?: string;
 }
 
 export function readWatchComments(id: string, limit: number, requestMore: boolean): string {
@@ -428,6 +476,23 @@ export function toggleWatchSubscribe(id: string, subscribe: boolean): string {
     }
     return tdApi(wantSub ? 'subscribe' : 'unsubscribe', statusKey);
   `, SUB_PRESS + SUB_STATE + SUB_API);
+}
+
+/**
+ * 读取观看数文案（同步脚本，runJavaScript 直接返回原始字符串）：
+ * 热门普通视频为“N人正在观看”（并发徽标），普通为“N次观看 · 日期”；
+ * 与 readWatchDetails 的 views 抓取同选择器链，供“正在观看”徽标 30s 轮询复用。
+ */
+export function readWatchViewsText(): string {
+  return `(() => {
+  const label = (node, limit = 240) => (node?.innerText || node?.textContent || '').trim().slice(0, limit);
+  return label(document.querySelector('ytd-watch-metadata ytd-watch-info-text'))
+    || label(document.querySelector('ytd-watch-info-text, yt-watch-info-text'))
+    || (window.ytInitialData?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [])
+      .map(row => row?.videoPrimaryInfoRenderer?.viewCount?.videoViewCountRenderer?.viewCount?.simpleText)
+      .find(Boolean)
+    || '';
+})()`;
 }
 
 export function decodeWatchDetails(result: string): WatchDetails | undefined {

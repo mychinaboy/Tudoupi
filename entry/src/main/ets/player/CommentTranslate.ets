@@ -15,8 +15,10 @@ const MAX_TEXT_LENGTH = 4800;
 const MAX_CACHE_ENTRIES = 400;
 const MAX_BATCH_ITEMS = 50;
 const BATCH_CHAR_BUDGET = 1200;
-const MAX_ATTEMPTS_PER_ENDPOINT = 2;
+const MAX_ATTEMPTS_PER_ENDPOINT = 3;
 const RETRY_DELAY_MS = 800;
+/** 429/403 风控：按尝试次数指数退避（1s/2s/…），比普通网络抖动等待更长。 */
+const RATE_LIMIT_RETRY_BASE_MS = 1000;
 
 const translationCache: Map<string, string> = new Map<string, string>();
 
@@ -88,8 +90,10 @@ export async function translateCommentBatch(texts: string[], target: string): Pr
       try {
         translated = await translateTextsWithLlm(chunkTexts, target);
         llmChunks++;
-      } catch (_) {
-        // LLM 失败（配额/网络）：回退 gtx 免费端点
+      } catch (error) {
+        const err = error as BusinessError;
+        hilog.warn(0x0, TAG, 'LLM comment chunk failed, falling back to gtx: %{public}s',
+          err.message ?? `${err.code}`);
       }
     }
     if (translated === undefined) {
@@ -102,6 +106,8 @@ export async function translateCommentBatch(texts: string[], target: string): Pr
     }
     if (translated === undefined) {
       failedChunks++;
+      hilog.warn(0x0, TAG, 'Comment chunk failed on all engines (%{public}d items)',
+        batchIndexes.length);
       continue;
     }
     for (let j = 0; j < batchIndexes.length && j < translated.length; j++) {
@@ -118,21 +124,87 @@ export async function translateCommentBatch(texts: string[], target: string): Pr
   if (pendingIndexes.length > 0) {
     hilog.info(0x0, TAG, 'Translated %{public}d of %{public}d comments tl=%{public}s engine=%{public}s (%{public}d chunks failed)',
       pendingIndexes.length - failedChunks, pendingIndexes.length, target,
-      useLlm ? 'llm-first' : 'gtx', failedChunks);
+      useLlm ? (llmChunks > 0 ? 'llm-first' : 'llm-failed-gtx') : 'gtx', failedChunks);
   }
   return out;
 }
 
-/** 单端点退避重试（429/网络抖动），全部失败返回 undefined 由调用方换端点。 */
+/**
+ * 长文本（视频简介）翻译：按行拆分逐行走评论批量管线（LLM 优先/gtx 兜底/缓存复用），
+ * 超长行按空格边界二次切分；译文为空（已是目标语言/引擎失败）的行回退原文，保留原行结构。
+ */
+export async function translateLongText(text: string, target: string): Promise<string> {
+  const lines = text.split(/\r?\n/);
+  const piecesPerLine: string[][] = [];
+  const flat: string[] = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      piecesPerLine.push([]);
+      continue;
+    }
+    const pieces = line.length > MAX_TEXT_LENGTH ? splitLongLine(line) : [line];
+    piecesPerLine.push(pieces);
+    for (const piece of pieces) {
+      flat.push(piece);
+    }
+  }
+  if (flat.length === 0) {
+    return '';
+  }
+  const translated = await translateCommentBatch(flat, target);
+  const outLines: string[] = [];
+  let cursor = 0;
+  for (const pieces of piecesPerLine) {
+    if (pieces.length === 0) {
+      outLines.push('');
+      continue;
+    }
+    const parts: string[] = [];
+    for (let k = 0; k < pieces.length; k++) {
+      const value = cursor + k < translated.length ? translated[cursor + k] : '';
+      parts.push(value ? value : pieces[k]);
+      cursor++;
+    }
+    outLines.push(parts.join(' '));
+  }
+  return outLines.join('\n');
+}
+
+/** 超长行按空格边界切分为引擎单条上限内的多段。 */
+function splitLongLine(line: string): string[] {
+  const parts: string[] = [];
+  let rest = line;
+  while (rest.length > MAX_TEXT_LENGTH) {
+    let cut = rest.lastIndexOf(' ', MAX_TEXT_LENGTH);
+    if (cut < Math.floor(MAX_TEXT_LENGTH / 2)) {
+      cut = MAX_TEXT_LENGTH;
+    }
+    parts.push(rest.substring(0, cut).trim());
+    rest = rest.substring(cut).trim();
+  }
+  if (rest.length > 0) {
+    parts.push(rest);
+  }
+  return parts;
+}
+
+/** 单端点退避重试（429 风控指数退避/网络抖动短退避），全部失败返回 undefined 由调用方换端点。 */
 async function translateChunkWithRetry(endpoint: string, lines: string[], target: string): Promise<string[] | undefined> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS_PER_ENDPOINT; attempt++) {
-    if (attempt > 0) {
-      await new Promise<void>(resolve => { setTimeout(resolve, RETRY_DELAY_MS * attempt); });
-    }
     try {
       return await requestGtxChunk(endpoint, lines, target);
-    } catch (_) {
-      // 429/网络抖动：退避后重试，仍失败换备用端点
+    } catch (error) {
+      const err = error as BusinessError;
+      const message = err.message ?? `${err.code}`;
+      const rateLimited = message.indexOf('http 429') >= 0 || message.indexOf('http 403') >= 0;
+      hilog.warn(0x0, TAG, 'gtx chunk failed (attempt %{public}d/%{public}d, %{public}s): %{public}s',
+        attempt + 1, MAX_ATTEMPTS_PER_ENDPOINT, rateLimited ? 'rate-limited' : 'network', message);
+      if (attempt + 1 < MAX_ATTEMPTS_PER_ENDPOINT) {
+        await new Promise<void>(resolve => {
+          setTimeout(resolve, rateLimited ? RATE_LIMIT_RETRY_BASE_MS * (attempt + 1) : RETRY_DELAY_MS);
+        });
+      }
     }
   }
   return undefined;
@@ -193,17 +265,28 @@ function parseGtxSegments(body: string): string[] {
   return segments;
 }
 
-/** 段 → 输入行对齐：编号优先，缺失过多时顺序兜底，未覆盖留空（调用方展示原文）。 */
+/** 段 → 输入行对齐：编号优先；无编号段视为上一编号行的续译（gtx 把长文本拆成多段返回），
+ *  拼回该行防止多句标题/评论译文被截断；缺失过多时顺序兜底，未覆盖留空（调用方展示原文）。 */
 function alignGtxSegments(segments: string[], count: number): string[] {
   const byId: Map<number, string> = new Map<number, string>();
   const lineRe = /^(\d+)[\t ]+([\s\S]*)$/;
+  let lastId = 0;
   for (const segment of segments) {
-    const match = lineRe.exec(segment.trim());
+    const trimmed = segment.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const match = lineRe.exec(trimmed);
     if (match) {
       const id = parseInt(match[1], 10);
-      if (id >= 1 && id <= count && !byId.has(id)) {
-        byId.set(id, match[2].trim());
+      if (id >= 1 && id <= count) {
+        byId.set(id, byId.has(id) ? `${byId.get(id)} ${match[2].trim()}` : match[2].trim());
+        lastId = id;
+        continue;
       }
+    }
+    if (lastId >= 1) {
+      byId.set(lastId, byId.has(lastId) ? `${byId.get(lastId)} ${trimmed}` : trimmed);
     }
   }
   const out: string[] = [];

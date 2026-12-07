@@ -8,6 +8,9 @@ import { HomeCard } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADVANCE_NATIVE_BROWSE,
   SUBSCRIBE_CHANNEL, UNSUBSCRIBE_CHANNEL, isNativeBrowsePath }
   from '../feed/NativeBrowseData';
+import { FETCH_SUBSCRIPTIONS_FEED, FETCH_SUBSCRIPTIONS_CONTINUATION, decodeFastSubs, decodeFastSubsPage,
+  channelFastScript, decodeFastChannel }
+  from '../feed/SubscriptionsFeed';
 import { youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 
 const BROWSE_ORIGIN = 'https://www.youtube.com';
@@ -140,6 +143,13 @@ export struct NativeBrowsePage {
   private noMore: boolean = false;
   private channelStage: number = 0;
   private channelForced: boolean = false;
+  private feedApiActive: boolean = false;
+  private feedApiFailed: boolean = false;
+  private feedApiToken: string = '';
+  private feedApiGuideDone: boolean = false;
+  private enrichTimer: number = -1;
+  private channelFastActive: boolean = false;
+  private channelApiFailed: boolean = false;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -161,6 +171,7 @@ export struct NativeBrowsePage {
   aboutToDisappear(): void {
     this.generation++;
     clearTimeout(this.timer);
+    clearTimeout(this.enrichTimer);
   }
 
   private sourcePath(): string {
@@ -172,11 +183,11 @@ export struct NativeBrowsePage {
   }
 
   private browseScript(): string {
-    if (this.section !== 'search') {
+    if (this.section !== 'search' && !this.channelPath) {
       return READ_NATIVE_BROWSE;
     }
     return `(() => {
-      const expected = new URL(${JSON.stringify(this.path)}, location.origin);
+      const expected = new URL(${JSON.stringify(this.sourcePath())}, location.origin);
       const current = new URL(location.href);
       if (current.pathname !== expected.pathname ||
         [...expected.searchParams].some(([key, value]) => current.searchParams.get(key) !== value)) return '';
@@ -185,7 +196,10 @@ export struct NativeBrowsePage {
   }
 
   private refresh(forceNetwork: boolean = false): void {
-    if (this.section === 'subscriptions' && this.channelStage === 1) {
+    if (this.section === 'subscriptions' && this.channelPath && this.channelStage === 1) {
+      this.channelStage = 2;
+    }
+    if (this.section === 'subscriptions' && this.channelStage === 1 && !this.channelPath) {
       return;
     }
     if (this.section === 'subscriptions' && forceNetwork) {
@@ -194,14 +208,24 @@ export struct NativeBrowsePage {
     }
     const generation = ++this.generation;
     clearTimeout(this.timer);
+    clearTimeout(this.enrichTimer);
+    this.feedApiActive = false;
+    this.feedApiFailed = false;
+    this.feedApiToken = '';
+    this.feedApiGuideDone = false;
+    this.channelFastActive = false;
+    this.channelApiFailed = false;
     this.busy = true;
     this.noMore = false;
     this.message = '';
-    if (!this.snapshot) {
+    if (!this.snapshot || (this.channelPath && !this.snapshot.cards.length)) {
       this.cache?.readBrowse(this.cacheKey()).then(snapshot => {
-        if (generation === this.generation && !this.snapshot && snapshot) {
+        if (generation === this.generation && snapshot &&
+          (!this.snapshot || (this.channelPath && !this.snapshot.cards.length && snapshot.cards.length))) {
           this.snapshot = snapshot;
-          this.channelSubscribed = snapshot.subscribed;
+          if (snapshot.subscribed !== undefined) {
+            this.channelSubscribed = snapshot.subscribed;
+          }
           this.mergeGuideChannels(snapshot.guideChannels);
           this.promoteLastSubscribed();
         }
@@ -226,12 +250,254 @@ export struct NativeBrowsePage {
     this.message = message;
   }
 
-  private schedule(generation: number, attempt: number): void {
+  private schedule(generation: number, attempt: number, delay: number = 550): void {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.read(generation, attempt), 550);
+    this.timer = setTimeout(() => this.read(generation, attempt), delay);
   }
 
   private async read(generation: number, attempt: number): Promise<void> {
+    if (generation !== this.generation) {
+      return;
+    }
+    if (this.section === 'subscriptions' && !this.channelPath && this.channelStage === 0 && !this.feedApiFailed) {
+      await this.readFast(generation, attempt);
+      return;
+    }
+    if (!this.channelApiFailed && this.isChannelFastPath()) {
+      await this.readChannelFast(generation, attempt);
+      return;
+    }
+    await this.readDom(generation, attempt);
+  }
+
+  /** 频道页（/@x 或 /channel/UC…，含 videos/shorts 等 tab，排除播放列表 tab）可走 ytInitialData 快路径。 */
+  private isChannelFastPath(): boolean {
+    if (!this.channelBasePath()) {
+      return false;
+    }
+    return !/\/(?:playlists|podcasts|releases)$/.test(this.sourcePath());
+  }
+
+  /** 订阅页首屏快路径：页面上下文内直接 fetch Innertube JSON，不等待 DOM 渲染；失败回落 readDom。 */
+  private async readFast(generation: number, attempt: number): Promise<void> {
+    let signal = '';
+    try {
+      signal = await this.web.runJavaScript(FETCH_SUBSCRIPTIONS_FEED);
+    } catch (_) {
+      signal = '';
+    }
+    if (generation !== this.generation) {
+      return;
+    }
+    const payload = decodeFastSubs(signal);
+    if (payload) {
+      if (payload.signedIn && !payload.cards.length && !payload.guide.length) {
+        hilog.info(0x0, 'NativeBrowse', 'Fast subs empty while signed in, fallback dom subs=%{public}s chan=%{public}s',
+          payload.dbgSubs ?? 'n/a', payload.dbgChan ?? 'n/a');
+        this.feedApiFailed = true;
+        await this.readDom(generation, 0);
+        return;
+      }
+      this.feedApiActive = true;
+      this.feedApiToken = payload.token;
+      this.feedApiGuideDone = payload.guide.length > 0;
+      const data: BrowseSnapshot = {
+        title: '', subtitle: '', description: '', avatar: '',
+        signedIn: payload.signedIn, ready: true, cards: payload.cards, links: [], guideChannels: []
+      };
+      this.snapshot = data;
+      if (payload.guide.length) {
+        this.mergeGuideChannels(payload.guide);
+        this.promoteLastSubscribed();
+        data.guideChannels = this.guideChannels;
+        this.persistGuideChannels();
+      }
+      this.cache?.replaceBrowse(this.cacheKey(), data).catch(() => {});
+      hilog.info(0x0, 'NativeBrowse', 'Fast subs rendered via=%{public}s cards=%{public}d guide=%{public}d token=%{public}s',
+        payload.via ?? 'unknown', payload.cards.length, this.guideChannels.length, String(Boolean(payload.token)));
+      if (!payload.guide.length) {
+        hilog.info(0x0, 'NativeBrowse', 'Fast subs guide empty chan=%{public}s', payload.dbgChan ?? 'n/a');
+      }
+      this.finish();
+      if (payload.signedIn && !this.feedApiGuideDone) {
+        this.startChannelListFetch();
+      } else {
+        this.scheduleEnrich(generation, 0);
+      }
+      return;
+    }
+    let marker = signal;
+    if (marker.length > 1 && marker.charAt(0) === '"') {
+      try {
+        marker = JSON.parse(marker) as string;
+      } catch (_) {
+        marker = '';
+      }
+    }
+    if ((marker === 'no-cfg' || marker === '') && attempt < 10) {
+      this.schedule(generation, attempt + 1);
+      return;
+    }
+    if (marker === 'pending' && attempt < 24) {
+      this.schedule(generation, attempt + 1);
+      return;
+    }
+    hilog.info(0x0, 'NativeBrowse', 'Fast subs unavailable signal=%{public}s attempt=%{public}d',
+      marker.slice(0, 40), attempt);
+    this.feedApiFailed = true;
+    await this.readDom(generation, 0);
+  }
+
+  /** 快路径渲染后延迟补齐 DOM 才有的信息：标题/副标题/入口链接/侧栏头像行。 */
+  private scheduleEnrich(generation: number, attempt: number): void {
+    clearTimeout(this.enrichTimer);
+    this.enrichTimer = setTimeout(() => this.enrichFast(generation, attempt), 900);
+  }
+
+  private async enrichFast(generation: number, attempt: number): Promise<void> {
+    if (generation !== this.generation || !this.feedApiActive || this.channelStage !== 0) {
+      return;
+    }
+    try {
+      const data = decodeNativeBrowse(await this.web.runJavaScript(this.browseScript()));
+      if (generation !== this.generation || !this.feedApiActive || !data?.ready || !this.snapshot) {
+        if (generation === this.generation && this.feedApiActive && attempt < 12) {
+          this.scheduleEnrich(generation, attempt + 1);
+        }
+        return;
+      }
+      const current = this.snapshot;
+      const merged: BrowseSnapshot = {
+        title: current.title || data.title, subtitle: current.subtitle || data.subtitle,
+        description: current.description || data.description, avatar: current.avatar || data.avatar,
+        signedIn: current.signedIn, ready: true, cards: current.cards,
+        links: data.links.length ? data.links : current.links, tabs: current.tabs,
+        guideChannels: this.guideChannels
+      };
+      let changed = merged.title !== current.title || merged.subtitle !== current.subtitle ||
+        merged.avatar !== current.avatar || merged.links.length !== current.links.length;
+      if (data.guideChannels?.length) {
+        this.mergeGuideChannels(data.guideChannels);
+        this.promoteLastSubscribed();
+        merged.guideChannels = this.guideChannels;
+        changed = true;
+      }
+      if (changed) {
+        this.snapshot = merged;
+        this.cache?.replaceBrowse(this.cacheKey(), merged).catch(() => {});
+        hilog.info(0x0, 'NativeBrowse', 'Fast subs enriched title=%{public}s links=%{public}d',
+          merged.title.slice(0, 24), merged.links.length);
+      }
+    } catch (_) {
+      // The DOM may still be hydrating; retry via scheduleEnrich below.
+    }
+    if (generation === this.generation && this.feedApiActive && attempt < 12) {
+      this.scheduleEnrich(generation, attempt + 1);
+    }
+  }
+
+  /** 频道页快路径：HTML 一到即解析 window.ytInitialData 渲染（标题/头像/订阅数/视频流/tab），
+    * 不等 DOM 水合；成功后延迟回读 DOM 补订阅态，失败回落 readDom。 */
+  private async readChannelFast(generation: number, attempt: number): Promise<void> {
+    let signal = '';
+    try {
+      signal = await this.web.runJavaScript(channelFastScript(this.sourcePath()));
+    } catch (_) {
+      signal = '';
+    }
+    if (generation !== this.generation) {
+      return;
+    }
+    const payload = decodeFastChannel(signal);
+    if (payload && (payload.title || payload.cards.length)) {
+      this.channelFastActive = true;
+      this.feedApiToken = payload.token;
+      this.channelTabs = payload.tabs;
+      const fastSubscribed = typeof payload.subscribed === 'boolean' ? payload.subscribed : undefined;
+      if (fastSubscribed !== undefined) {
+        this.channelSubscribed = fastSubscribed;
+        hilog.info(0x0, 'NativeBrowse', 'Fast channel subscribed=%{public}s', String(fastSubscribed));
+      }
+      const data: BrowseSnapshot = {
+        title: payload.title, subtitle: payload.subtitle, description: payload.description,
+        avatar: payload.avatar, signedIn: true, ready: true, cards: payload.cards, links: [],
+        tabs: payload.tabs, guideChannels: this.guideChannels, subscribed: fastSubscribed
+      };
+      this.snapshot = data;
+      this.cache?.replaceBrowse(this.cacheKey(), data).catch(() => {});
+      hilog.info(0x0, 'NativeBrowse', 'Fast channel rendered cards=%{public}d tabs=%{public}d token=%{public}s',
+        payload.cards.length, payload.tabs.length, String(Boolean(payload.token)));
+      this.finish();
+      this.scheduleChannelEnrich(generation, 0);
+      return;
+    }
+    let marker = signal;
+    if (marker.length > 1 && marker.charAt(0) === '"') {
+      try {
+        marker = JSON.parse(marker) as string;
+      } catch (_) {
+        marker = '';
+      }
+    }
+    if (marker === 'nav' && attempt < 20) {
+      this.schedule(generation, attempt + 1, 300);
+      return;
+    }
+    hilog.info(0x0, 'NativeBrowse', 'Fast channel unavailable signal=%{public}s attempt=%{public}d',
+      marker.slice(0, 40), attempt);
+    this.channelApiFailed = true;
+    await this.readDom(generation, 0);
+  }
+
+  private scheduleChannelEnrich(generation: number, attempt: number): void {
+    clearTimeout(this.enrichTimer);
+    this.enrichTimer = setTimeout(() => this.enrichChannel(generation, attempt), attempt === 0 ? 600 : 450);
+  }
+
+  /** 快路径渲染后回读 DOM：补齐订阅按钮状态、登录态及快路径可能缺失的页头/tab 信息。 */
+  private async enrichChannel(generation: number, attempt: number): Promise<void> {
+    if (generation !== this.generation || !this.channelFastActive || this.channelApiFailed) {
+      return;
+    }
+    let settled = false;
+    try {
+      const data = decodeNativeBrowse(await this.web.runJavaScript(this.browseScript()));
+      if (generation !== this.generation || !this.channelFastActive) {
+        return;
+      }
+      if (data?.ready && this.snapshot) {
+        settled = data.subscribed !== undefined;
+        if (data.subscribed !== undefined && this.channelSubscribed !== data.subscribed) {
+          this.channelSubscribed = data.subscribed;
+        }
+        const current = this.snapshot;
+        if (!this.channelTabs.length && data.tabs?.length) {
+          this.channelTabs = data.tabs;
+        }
+        const merged: BrowseSnapshot = {
+          title: current.title || data.title, subtitle: current.subtitle || data.subtitle,
+          description: current.description || data.description, avatar: current.avatar || data.avatar,
+          signedIn: data.signedIn, ready: true, cards: current.cards,
+          links: current.links.length ? current.links : data.links, tabs: this.channelTabs,
+          guideChannels: this.guideChannels, subscribed: data.subscribed
+        };
+        if (merged.title !== current.title || merged.subtitle !== current.subtitle ||
+          merged.avatar !== current.avatar || merged.links.length !== current.links.length ||
+          merged.signedIn !== current.signedIn || merged.tabs !== current.tabs ||
+          merged.subscribed !== current.subscribed) {
+          this.snapshot = merged;
+          this.cache?.replaceBrowse(this.cacheKey(), merged).catch(() => {});
+        }
+      }
+    } catch (_) {
+      // The DOM may still be hydrating; retry below.
+    }
+    if (generation === this.generation && this.channelFastActive && !settled && attempt < 18) {
+      this.scheduleChannelEnrich(generation, attempt + 1);
+    }
+  }
+
+  private async readDom(generation: number, attempt: number): Promise<void> {
     if (generation !== this.generation) {
       return;
     }
@@ -288,6 +554,22 @@ export struct NativeBrowsePage {
       (this.section === 'subscriptions' && this.channelStage === 1)) {
       return;
     }
+    if (this.section === 'subscriptions' && !this.channelPath && this.feedApiActive) {
+      if (!this.feedApiToken) {
+        this.noMore = true;
+        return;
+      }
+      await this.moreViaApi(before);
+      return;
+    }
+    if (this.channelFastActive) {
+      if (!this.feedApiToken) {
+        this.noMore = true;
+        return;
+      }
+      await this.moreViaApi(before);
+      return;
+    }
     const generation = this.generation;
     this.paging = true;
     try {
@@ -318,6 +600,73 @@ export struct NativeBrowsePage {
       }
     } catch (_) {
       // The next scroll to the end can retry.
+    } finally {
+      this.paging = false;
+    }
+  }
+
+  /** 快路径翻页：Innertube continuation token 取下一页视频流，失败静默结束 API 翻页。 */
+  private async moreViaApi(before: BrowseSnapshot): Promise<void> {
+    const generation = this.generation;
+    this.paging = true;
+    let emptyRounds = 0;
+    try {
+      for (let attempt = 0; attempt < 14 && this.generation === generation; attempt++) {
+        const signal = await this.web.runJavaScript(FETCH_SUBSCRIPTIONS_CONTINUATION);
+        if (this.generation !== generation) {
+          return;
+        }
+        const page = decodeFastSubsPage(signal);
+        if (!page) {
+          let marker = signal;
+          if (marker.length > 1 && marker.charAt(0) === '"') {
+            try {
+              marker = JSON.parse(marker) as string;
+            } catch (_) {
+              marker = '';
+            }
+          }
+          if (marker === 'pending') {
+            await new Promise<void>(resolve => { setTimeout(resolve, 400); });
+            continue;
+          }
+          this.feedApiToken = '';
+          hilog.info(0x0, 'NativeBrowse', 'Fast subs continuation ended signal=%{public}s', marker.slice(0, 40));
+          return;
+        }
+        this.feedApiToken = page.token;
+        const known = new Set(before.cards.map(card => card.id));
+        const fresh = page.cards.filter(card => !known.has(card.id));
+        const additional = this.channelFastActive ? fresh.map((card: HomeCard): HomeCard => ({
+          id: card.id, title: card.title, author: before.title || card.author,
+          avatar: before.avatar || card.avatar, stats: card.stats, image: card.image,
+          duration: card.duration, shorts: card.shorts, browsePath: card.browsePath
+        })) : fresh;
+        if (!additional.length) {
+          emptyRounds++;
+          if (!page.token || emptyRounds >= 2) {
+            this.noMore = true;
+            return;
+          }
+          await new Promise<void>(resolve => { setTimeout(resolve, 400); });
+          continue;
+        }
+        const snapshot: BrowseSnapshot = {
+          title: before.title, subtitle: before.subtitle, description: before.description, avatar: before.avatar,
+          signedIn: before.signedIn, ready: before.ready, links: before.links, tabs: before.tabs,
+          cards: before.cards.concat(additional), guideChannels: this.guideChannels
+        };
+        this.snapshot = snapshot;
+        this.cache?.replaceBrowse(this.cacheKey(), snapshot).catch(() => {});
+        if (!page.token) {
+          this.noMore = true;
+        }
+        hilog.info(0x0, 'NativeBrowse', 'Fast subs appended=%{public}d total=%{public}d more=%{public}s',
+          additional.length, snapshot.cards.length, String(Boolean(page.token)));
+        return;
+      }
+    } catch (_) {
+      this.feedApiToken = '';
     } finally {
       this.paging = false;
     }
@@ -358,8 +707,11 @@ export struct NativeBrowsePage {
     }
     this.channelPath = target;
     this.channelTabs = [];
-    this.snapshot = undefined;
     this.channelSubscribed = this.isRowChannel(this.normalizeChannel(target));
+    this.snapshot = {
+      title: link.title, subtitle: '', description: '', avatar: link.avatar,
+      signedIn: true, ready: true, cards: [], links: [], guideChannels: this.guideChannels
+    };
     this.refresh();
   }
 
@@ -895,7 +1247,7 @@ export struct NativeBrowsePage {
                       .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh())
                   }.width('100%')
                 }
-                if (this.busy && !this.snapshot) {
+                if (this.busy && !(this.snapshot?.cards.length || this.snapshot?.links.length)) {
                   LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
                 } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
                   !this.snapshot?.signedIn && this.section === 'subscriptions' && !this.message) {

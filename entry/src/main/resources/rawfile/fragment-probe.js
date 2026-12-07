@@ -98,6 +98,23 @@
     };
     window.appRequestedVideoStart = Number(params.get('appStart')) || 0;
     window.appRequestedVideoHeight = Number(params.get('appHeight')) || 0;
+    // 画质偏好泄漏修复：YouTube 页面播放器把用户选的清晰度持久化到
+    // localStorage（yt-player-quality / yt-player-format），ArkWeb 所有
+    // WebView 共享同一存储 → 下一个视频的新页面会恢复上一个视频设置的
+    // 清晰度。无显式 appQuality 固定（新视频首次打开）时清掉持久值，
+    // 让每个新视频都从应用级偏好（auto）重新决策；显式切换仍经
+    // appQuality + setPlaybackQualityRange 固定，不受影响。
+    const pinnedAppQuality = params.get('appQuality') || '';
+    let storedYtQuality = '';
+    try {
+      storedYtQuality = String(localStorage.getItem('yt-player-quality') || '');
+    } catch (_) {}
+    if (!pinnedAppQuality) {
+      try { localStorage.removeItem('yt-player-quality'); } catch (_) {}
+      try { localStorage.removeItem('yt-player-format'); } catch (_) {}
+    }
+    diagLog('yt quality store=' + (storedYtQuality ? storedYtQuality.slice(0, 140) : '-') +
+      (pinnedAppQuality ? ' pin=' + pinnedAppQuality : ' cleared'));
     diagT0 = Date.now();
     // 启动归因：page load、首个 googlevideo（SABR 流）/youtubei 请求的发出与
     // 响应头时刻。只观察不改动请求；base.js 计时在 6s/15s/append#1 时采样。
@@ -107,10 +124,26 @@
     let diagGv = 0;
     let diagYti = 0;
     let diagXhr = 0;
+    // uBlock 系扩展的核心原理：贴片广告由页面播放器向广告服务器拉取
+    // （doubleclick/googlesyndication 的 VAST + /api/stats/ads 打点），请求在
+    // 网络层失败后播放器判定「无广告可放」直接播正片。ArkWeb 无扩展系统，
+    // 在 document-start 的 fetch/XHR/beacon hook 里实现同等网络拦截。
+    // 黑名单只覆盖 YouTube 专项广告端点：/youtubei/v1/player（种子捕获）与
+    // googlevideo 视频流绝不在列；实测（7/7）改写 adSlots/adPlacements 拦不住
+    // 服务端下发，必须拦请求本身。广告请求一律模拟网络失败（reject/abort），
+    // 假 200/204 响应可能被广告 SDK 当作可解析的 VAST 继续走。
+    const AD_HOST = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.com)(:|\/)/;
+    const AD_PATH = /^https:\/\/(www\.|m\.|music\.|tv\.)?youtube\.com(:443)?\/(api\/stats\/ads|api\/stats\/atr|pagead\/|ptracking|get_midroll_info)([\/?]|$)/;
+    function adBlockedUrl(url) {
+      return AD_HOST.test(url) || AD_PATH.test(url);
+    }
     const diagFetch = window.fetch;
     if (typeof diagFetch === 'function') {
       window.fetch = function() {
         const url = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
+        if (adBlockedUrl(url)) {
+          return Promise.reject(new TypeError('blocked'));
+        }
         const isGv = /googlevideo\.com\//.test(url);
         const isYti = /\/youtubei\/v1\//.test(url);
         if (!diagT0 || (!isGv && !isYti)) return diagFetch.apply(this, arguments);
@@ -180,9 +213,19 @@
     const diagXhrSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function() {
       this.__appDiagUrl = typeof arguments[1] === 'string' ? arguments[1] : '';
+      this.__appAdBlocked = adBlockedUrl(this.__appDiagUrl);
       return diagXhrOpen.apply(this, arguments);
     };
     XMLHttpRequest.prototype.send = function() {
+      if (this.__appAdBlocked) {
+        const self = this;
+        // 不发送，异步派发 error + abort 模拟网络失败，触发广告 SDK 降级。
+        setTimeout(() => {
+          try { self.dispatchEvent(new Event('error')); } catch (_) {}
+          try { self.abort(); } catch (_) {}
+        }, 0);
+        return;
+      }
       const url = this.__appDiagUrl;
       if (diagT0 && url && diagXhr < 6 && /googlevideo\.com\/|\/youtubei\/v1\//.test(url)) {
         diagXhr++;
@@ -191,6 +234,17 @@
       }
       return diagXhrSend.apply(this, arguments);
     };
+    const diagBeacon = typeof navigator.sendBeacon === 'function' ?
+      navigator.sendBeacon.bind(navigator) : undefined;
+    if (diagBeacon) {
+      navigator.sendBeacon = function() {
+        const url = typeof arguments[0] === 'string' ? arguments[0] : String(arguments[0] || '');
+        if (adBlockedUrl(url)) {
+          return true;
+        }
+        return diagBeacon.apply(navigator, arguments);
+      };
+    }
     setTimeout(diagDumpBaseJs, 6000);
     setTimeout(diagDumpBaseJs, 15000);
     const diagSeen = { ad: -1, state: -9, ipr: false, player: false };
@@ -234,7 +288,7 @@
     // 误点。因此 querySelectorAll 全匹配 + adShowing 门控 + checkVisibility
     // 真可见（Chromium 105+）+ 非 disabled，点击记录 className。
     // 同时维护 window.__appAdInfo = '<贴片已持续ms>,<是否见过跳过按钮>,<贴片总长ms>'，
-    // 无贴片时为空串；经 READ_PLAYER 信封带给 app 侧。不可跳贴片（>7s 且
+    // 无贴片时为空串；经 READ_PLAYER 信封带给 app 侧。不可跳贴片（>6s 且
     // 从无跳过按钮）由 app 提前静默重载，不再死等 21s 超时；贴片总长取自
     // #movie_player video 的 duration（CSAI 时为贴片自身长度；SSAI/直播拼流
     // 时为拼接流长度或非有限值，app 侧按"不可信"回退原判定）。
@@ -288,10 +342,14 @@
       }
     };
     let refillTimer;
-    window.appRequestMore = (seconds, refill = false) => {
+    window.appRequestMore = (seconds, refill = false, live = false) => {
       const player = playerOf();
       if (!player || typeof player.seekTo !== 'function' || !Number.isFinite(seconds)) return;
-      seekSource(seconds);
+      // 直播不做 seekTo：live 播放器 seek 后从新位置重新 append，会与探针
+      // videoEnd 产生 0.14s 以上缺口，makePacket 容差放行前直接死锁断流
+      // （r21 实测所有直播恰好在首次 demand 后冻结在 2 个分片）。直播靠
+      // refill 保持页面播放器在 live edge 持续 append 即可。
+      if (!live) seekSource(seconds);
       if (refill) {
         try { player.playVideo(); } catch (_) {}
         clearTimeout(refillTimer);
@@ -501,6 +559,9 @@
     if (stopped || (kind !== 'audio' && kind !== 'video') || !(bytes instanceof ArrayBuffer) ||
         bytes.byteLength === 0) return;
     if (bytes.byteLength >= 8 && ascii(new Uint8Array(bytes), 4) === 'ftyp') {
+      if (isWatchSource && diagT0) {
+        diagLog('capture reset kind=' + kind + ' bytes=' + bytes.byteLength);
+      }
       tracks[kind] = [];
       sizes[kind] = 0;
     }
@@ -782,9 +843,15 @@
   let done = false;
   let audioStats;
   let audioSegments = 0;
-  let qualitySeekAt = 0;
-  let qualityWait = "";
-  let qualityMismatchAt = 0;
+    let qualitySeekAt = 0;
+    let qualityWait = "";
+    let qualityMismatchAt = 0;
+    let liveMode = false;
+    // 中继（重标记）时间线游标：发布链按内容时长累加、不含捕获侧空洞。
+    // relayVideoEnd 恒等于「已发布内容的合成时间线终点」，与
+    // FragmentPlaylist 的 sourceEnd（T0 + Σseconds）严格一致。
+    let relayVideoEnd = 0;
+    let relayAudioEnd = 0;
 
   if (audioRelay) {
     addEventListener('message', event => {
@@ -807,6 +874,21 @@
     sizes[kind] = keep.reduce((total, bytes) => total + bytes.length, 0);
   }
 
+  // 就地改写分片 tfdt 基准媒体时间：v1 在偏移 12 用 BigUint64，v0 用 Uint32
+  // （与 readTrack 读取侧 761-762 行对称）。deltaSeconds 为中继时间线相对
+  // 内容时间线的偏移，按轨道 timescale 取整。moof 为 slice 副本，不影响
+  // 原始 MSE 存储与后续 readTrack 重解析。
+  function restampPart(part, scale, deltaSeconds) {
+    const tfdt = one(children(one(children(part.moof), 'traf')), 'tfdt');
+    const data = view(tfdt);
+    const delta = Math.round(deltaSeconds * scale);
+    if (tfdt[8] === 1) {
+      data.setBigUint64(12, BigInt(Number(data.getBigUint64(12)) + delta));
+    } else {
+      data.setUint32(12, data.getUint32(12) + delta);
+    }
+  }
+
   function makeAudioPacket(duration) {
     const audio = readTrack(concat(tracks.audio), 2, 'audio');
     audio.chunkCount = tracks.audio.length;
@@ -827,8 +909,11 @@
     const first = parts[0];
     if (!first || first.at > audioEnd + 0.18 || first.end - audioEnd > 20) return;
     view(one(children(first.moof), 'mfhd')).setUint32(12, moofSequence++);
+    // 媒体包携带真实时间线起点：直播跳变后首个媒体分片可能晚于 init 包
+    // 发布的 timelineStart，页面据此对齐 FragmentPlaylist 合成时间线。
     packet = {init:false, seconds:first.end - audioEnd, end:first.end >= duration - 0.25,
-      bytes:concat([first.moof, first.mdat]), cut:first.end, audioCursor:first.end, audio };
+      bytes:concat([first.moof, first.mdat]), cut:first.end, audioCursor:first.end,
+      timelineStart:first.at, audio };
   }
 
   function makePacket(duration) {
@@ -897,6 +982,8 @@
       qualityWait = '';
       videoEnd = video.parts[0].at;
       audioEnd = audio.parts[0].at;
+      relayVideoEnd = videoEnd;
+      relayAudioEnd = audioEnd;
       const mvhd = one(video.init, 'mvhd').slice();
       setDuration(mvhd, 24, 32, 0);
       view(mvhd).setUint32(mvhd.length - 4, 3);
@@ -912,7 +999,16 @@
 
     const nextVideo = video.parts.filter(part => part.at >= videoEnd - 0.035 && part.end > videoEnd + 0.02);
     const nextAudio = audio.parts.filter(part => part.at >= audioEnd - 0.045 && part.end > audioEnd + 0.02);
-    if (!nextVideo.length || nextVideo[0].at > videoEnd + 0.14) return;
+    if (!nextVideo.length) return;
+    if (liveMode && nextVideo[0].at > videoEnd + 8) {
+      // 直播页画质切换/追帧可能以新 init 重开 MSE 并直接落到直播边缘，捕获
+      // 位置远超探针游标。8s 容差外硬等分片会永久死锁（v1.0.14 CTITV NEWS
+      // 实测 init 后 0 分片、mpv 21s 超时）。跳到捕获位置续传。
+      videoEnd = nextVideo[0].at - 0.001;
+      audioEnd = Math.max(audioEnd, videoEnd);
+      diagLog('rolling live jump to ' + Math.round(videoEnd));
+    }
+    if (nextVideo[0].at > videoEnd + (liveMode ? 8 : 0.14)) return;
     const audioAvailable = Math.max(audioEnd, nextAudio[nextAudio.length - 1]?.end ?? 0);
     const videoGroup = [];
     for (const part of nextVideo) {
@@ -927,11 +1023,21 @@
     const audioGroup = [];
     let audioCursor = audioEnd;
     for (const part of nextAudio) {
-      if (part.at >= cut || part.at > audioCursor + 0.14) break;
+      if (part.at >= cut || part.at > audioCursor + (liveMode ? 8 : 0.14)) break;
       audioGroup.push(part);
       audioCursor = part.end;
     }
     if (audioCursor + 0.2 < cut) return;
+    // tfdt 重标记：把本组分片的时间基准平移到中继时间线（relayVideoEnd 起
+    // 连续累加内容时长、不含捕获侧空洞），发布链 PTS 严格连续，mpv 不再因
+    // 5-6s 内容空洞触发 audio timestamp reset。videoGap/audioGap 仍按内容
+    // 时间线记录（捕获侧空洞的可见性诊断）。秒数为内容时长（cut - 组首
+    // content at），中继 sourceEnd 与 FragmentPlaylist 合成时间线逐包一致，
+    // alignTimeline 增量归零，r28 重建仅作兜底。
+    const videoDelta = relayVideoEnd - videoGroup[0].at;
+    const audioDelta = audioGroup.length ? relayAudioEnd - audioGroup[0].at : 0;
+    for (const part of videoGroup) restampPart(part, video.scale, videoDelta);
+    for (const part of audioGroup) restampPart(part, audio.scale, audioDelta);
     const ordered = [...videoGroup, ...audioGroup].sort((a, b) => a.at - b.at);
     const bytes = [];
     for (const part of ordered) {
@@ -939,9 +1045,17 @@
       bytes.push(part.moof, part.mdat);
     }
     const finished = Number.isFinite(peakDuration) && peakDuration > 0 && cut >= peakDuration - 0.3;
-    packet = {init:false, seconds:cut - videoEnd, end:finished, bytes:concat(bytes),
+    // 媒体包携带真实时间线起点：直播跳变（rolling live jump）后首个媒体
+    // 分片落在跳变后的位置，晚于 init 包的 timelineStart（跳变前的位置）。
+    // 页面用该值把 FragmentPlaylist 的合成时间线对齐到真实内容位置。
+    // 重标记后 timelineStart/relayVideoEnd 为中继时间线（含跳变则被压缩回
+    // 连续位置），页面 align 天然对齐。
+    packet = {init:false, seconds:cut - videoGroup[0].at, end:finished, bytes:concat(bytes),
       cut, audioCursor, video, audio, videoGap:videoGroup[0].at - videoEnd,
-      audioGap:audioGroup.length ? audioGroup[0].at - audioEnd : 0 };
+      timelineStart:relayVideoEnd,
+      relayVideoEnd:relayVideoEnd + cut - videoGroup[0].at,
+      audioGap:audioGroup.length ? audioGroup[0].at - audioEnd : 0,
+      relayAudioEnd:audioGroup.length ? audioCursor + audioDelta : relayAudioEnd };
   }
 
   window.appRollingProbe = {
@@ -964,9 +1078,40 @@
       lastDemand = 0;
       lastDemandAt = 0;
       peakDuration = 0;
+      // 中继游标清零：下一个 init 包重新对齐（requestMore 门控暂回退内容游标）。
+      relayVideoEnd = 0;
+      relayAudioEnd = 0;
     },
     state() { return { videoEnd, audioEnd, lastDemand, sequence, done, audioStats, audioSegments, qualityWait, error: this.error || '' }; },
-    next(duration) {
+    diag() {
+      const r2 = (n) => Math.round(n * 100) / 100;
+      const out = { initial: initial ? 1 : 0,
+        packet: packet ? (packet.init ? 'init' : packet.finish ? 'finish' : 'media') : '',
+        liveMode: liveMode ? 1 : 0, stopped: stopped ? 1 : 0, done: done ? 1 : 0,
+        peakDuration: r2(peakDuration), videoEnd: r2(videoEnd), audioEnd: r2(audioEnd),
+        relayEnd: r2(relayVideoEnd), drift: r2(videoEnd - relayVideoEnd),
+        lastDemand: r2(lastDemand), sequence, moofSequence,
+        sizes: { audio: sizes.audio, video: sizes.video },
+        reqH: window.appRequestedVideoHeight || 0, qualityWait, error: this.error || '' };
+      try {
+        const v = readTrack(concat(tracks.video), 1, 'video');
+        out.vParts = v.parts.length;
+        out.vFirst = v.parts.length ? [r2(v.parts[0].at), r2(v.parts[0].end)] : null;
+        out.vLast = v.parts.length ? [r2(v.parts[v.parts.length - 1].at), r2(v.parts[v.parts.length - 1].end)] : null;
+      } catch (error) { out.vError = String(error.message || error); }
+      try {
+        const a = readTrack(concat(tracks.audio), 2, 'audio');
+        out.aParts = a.parts.length;
+        out.aFirst = a.parts.length ? [r2(a.parts[0].at), r2(a.parts[0].end)] : null;
+        out.aLast = a.parts.length ? [r2(a.parts[a.parts.length - 1].at), r2(a.parts[a.parts.length - 1].end)] : null;
+      } catch (error) { out.aError = String(error.message || error); }
+      return out;
+    },
+    next(duration, live) {
+      // live 必须在此设置（而非仅 requestMore）：usingFragments 在原生启动前为
+      // false，requestMore 不会被调用，liveMode 恒 0，直播跳转修复无法生效
+      // （LL 直播每 append 含 ftyp，轨道仅存最新段，切画质重载必然死锁）。
+      liveMode = !!live;
       try {
         makePacket(duration);
         this.error = '';
@@ -988,6 +1133,8 @@
       } else {
         videoEnd = packet.cut;
         audioEnd = packet.audioCursor;
+        if (packet.relayVideoEnd !== undefined) relayVideoEnd = packet.relayVideoEnd;
+        if (packet.relayAudioEnd !== undefined) relayAudioEnd = packet.relayAudioEnd;
         if (packet.video) trimTrack(packet.video, 'video', videoEnd);
         else audioSegments++;
         trimTrack(packet.audio, 'audio', audioEnd);
@@ -996,21 +1143,31 @@
       }
       packet = undefined;
     },
-    requestMore(nativeTime, duration) {
+    requestMore(nativeTime, duration, live) {
+      liveMode = !!live;
       const backgroundAudio = audioRelay && document.hidden;
       const lead = audioRelay && !backgroundAudio ? 13 : 46;
-      const bufferedEnd = backgroundAudio ? Math.max(videoEnd, audioEnd) : videoEnd;
+      // lead 门控用中继游标（nativeTime 是 mpv 在中继时间线上的播放头；
+      // 重标记压缩空洞后内容游标超前中继游标，用内容游标会永久压制 demand
+      // 造成断供）。target 保持内容锚定（VOD seekTo 必须落在内容时间线上）。
+      const gateEnd = relayVideoEnd > 0 ? Math.max(relayVideoEnd, relayAudioEnd) : videoEnd;
+      const bufferedEnd = backgroundAudio ? Math.max(videoEnd, audioEnd) : gateEnd;
       const limit = peakDuration || duration;
-      if (stopped || done || bufferedEnd - nativeTime > lead || !limit || bufferedEnd >= limit - 0.12) return;
-      if (Date.now() - lastDemandAt < (lastDemand === bufferedEnd ? 6900 : 2500)) return;
+      // mpv 未启动（nativeTime=0）时直播仍需续源：直播游标常在 DVR 深处
+      // （如 3450s），lead 门控会永久压制 demand（v1.0.14 实测 lastDemand=0
+      // 卡到 21s 超时）。仅 VOD 保持原压制。
+      if (stopped || done || bufferedEnd <= 0 || !limit ||
+        (nativeTime > 0 ? bufferedEnd - nativeTime > lead : !live) ||
+        (!live && bufferedEnd >= limit - 0.12)) return;
+      if (Date.now() - lastDemandAt < (lastDemand === bufferedEnd && !live ? 6900 : 2500)) return;
       lastDemand = bufferedEnd;
       lastDemandAt = Date.now();
-      const target = Math.min(limit - 0.12, bufferedEnd + 0.16);
+      const target = Math.min(limit - 0.12, (backgroundAudio ? bufferedEnd : videoEnd) + 0.16);
       if (backgroundAudio) {
         document.querySelector('#player')?.contentWindow?.postMessage(
           { appAudioOnly:true, targetMs:Math.round(target * 1000), nearEnd:limit - bufferedEnd < 25 }, 'https://www.youtube.com');
       }
-      window.appRequestMore?.(target, !audioRelay && bufferedEnd - nativeTime <= 14);
+      window.appRequestMore?.(target, !audioRelay && bufferedEnd - nativeTime <= 14, live);
     }
   };
 

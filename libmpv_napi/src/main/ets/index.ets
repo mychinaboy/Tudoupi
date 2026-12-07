@@ -10,7 +10,6 @@ export {
   setHttpProxyEnv,
   probeVideoHwDecoders,
   getHwdecCodecsWhitelist,
-  probeVideoSuperResolution,
   registerDirectStream,
   registerHlsStream,
   registerPushStream,

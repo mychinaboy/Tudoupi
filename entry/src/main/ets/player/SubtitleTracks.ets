@@ -222,7 +222,8 @@ function extractInnertubeApiKey(html: string): string {
  * 失败时回退 watch 页轨道。
  */
 export async function fetchSubtitleTracks(videoId: string, cookie: string,
-  webViewPost?: (url: string, jsonBody: string) => Promise<string>): Promise<SubtitleTrack[]> {
+  webViewPost?: (url: string, jsonBody: string) => Promise<string>,
+  webViewPlayerCaptions?: () => Promise<string>): Promise<SubtitleTrack[]> {
   const url = youtubeLocalizedUrl(WATCH_URL + encodeURIComponent(videoId) + '&bpctr=9999999999&has_verified=1&hl=en');
   let body = '';
   try {
@@ -258,6 +259,24 @@ export async function fetchSubtitleTracks(videoId: string, cookie: string,
   if (innertubeTracks.length > 0) {
     hilog.info(0x0, TAG, 'Fetched %{public}d subtitle tracks (innertube ANDROID)', innertubeTracks.length);
     return innertubeTracks;
+  }
+  // watch 页 0 轨 + innertube 被风控（LOGIN_REQUIRED）时的最后来源：页内活动播放器
+  // 自己的 playerResponse.captions（与播放同会话，不受出口 IP bot 标记影响）。
+  if (watchTracks.length === 0 && webViewPlayerCaptions) {
+    try {
+      const raw = await webViewPlayerCaptions();
+      if (raw.length > 0) {
+        const renderer = JSON.parse(raw) as CaptionTracklistRenderer;
+        const playerTracks = toTracks(renderer.captionTracks ?? [], originalAudioCaptionIndex(renderer));
+        if (playerTracks.length > 0) {
+          hilog.info(0x0, TAG, 'Live player captions: %{public}d tracks', playerTracks.length);
+          return playerTracks;
+        }
+      }
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, TAG, 'Live player captions unavailable: %{public}s', err.message ?? `${err.code}`);
+    }
   }
   hilog.warn(0x0, TAG, 'Innertube ANDROID unavailable, using %{public}d watch page tracks', watchTracks.length);
   return watchTracks;
@@ -653,6 +672,48 @@ export async function fetchTrackCues(track: SubtitleTrack, cookie: string,
   }
   hilog.warn(0x0, TAG, 'No cues for track %{public}s', track.languageCode);
   return [];
+}
+
+/**
+ * 字幕轨语言与应用 UI 语言是否同语言（zh 简繁互通、主码比较）。
+ * 语言码为空时视为相同（无法判定时保守不自动开字幕）。
+ */
+export function isSameSubtitleLanguage(trackLang: string, uiLocale: string): boolean {
+  const track = normalizeTrackLang(trackLang);
+  if (track.length === 0) {
+    return true;
+  }
+  const target = appLangKey(uiLocale);
+  if (target.startsWith('zh') && track.startsWith('zh')) {
+    return true;
+  }
+  return track === target;
+}
+
+/**
+ * 判定视频原声语言码（用于字幕偏好关闭时识别外语视频自动开字幕）：
+ * 优先与默认（原声）音轨对应的字幕轨语言；否则首条 asr 轨（ASR 跟随口音语言）；
+ * 否则首条轨。无法判定返回 ''。rendererJson 为 playerCaptionsTracklistRenderer JSON 文本。
+ */
+export function detectOriginalTrackLanguage(rendererJson: string): string {
+  if (rendererJson.trim().length === 0) {
+    return '';
+  }
+  try {
+    const renderer = JSON.parse(rendererJson) as CaptionTracklistRenderer;
+    const tracks = toTracks(renderer.captionTracks ?? [], originalAudioCaptionIndex(renderer));
+    const original = tracks.find((t: SubtitleTrack): boolean => t.isOriginalAudio && t.languageCode.length > 0);
+    if (original) {
+      return original.languageCode;
+    }
+    const asr = tracks.find((t: SubtitleTrack): boolean => t.kind === 'asr' && t.languageCode.length > 0);
+    if (asr) {
+      return asr.languageCode;
+    }
+    return tracks.length > 0 ? tracks[0].languageCode : '';
+  } catch (_) {
+    return '';
+  }
 }
 
 /** 菜单展示名：轨道名（或语言码）+ 自动生成/自动翻译标注。 */

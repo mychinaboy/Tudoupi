@@ -16,7 +16,6 @@
 #include "fast_perf_hint.h"
 #include "global_napi.h"
 #include "hwdec_probe.h"
-#include "vpe_super_resolution.h"
 #include <qos/qos.h>
 #include "media_info_napi.h"
 #include "mux_napi.h"
@@ -230,10 +229,6 @@ struct PlayerContext {
     /** Observed string/stats property snapshot updated asynchronously by eventThread. */
     mutex cachedPropsMutex;
     unordered_map<string, string> cachedProps;
-    /** Huawei video super-resolution (VPE detail enhancer) chain state. */
-    VpeChain vpe;
-    /** Whether the user wants super-resolution on; per-source gating happens in entry. */
-    atomic_bool superResolutionWanted {false};
     /** High-spec stream hint (>=1440p or >=50fps), derived from pre-init skiploopfilter=nonkey. */
     bool highSpecStream = false;
 };
@@ -1054,13 +1049,6 @@ void ApplyWindowOption(PlayerContext& ctx)
     // be misrouted as surfaceIds by the mpv-side heuristic.
     string wid;
     const char* widSource = "surfaceId";
-    // Super-resolution chain active: mpv renders into the VPE input surface and
-    // the VPE instance forwards enhanced frames to the window it created from
-    // ctx.surfaceId, so wid must point at the VPE input surface.
-    if (ctx.vpe.active && ctx.vpe.inputSurfaceId != 0) {
-        wid = std::to_string(ctx.vpe.inputSurfaceId);
-        widSource = "vpe-input";
-    } else
     // DORMANT: 产品渲染走 entry 内联 XComponent + surfaceId；启用条件：entry 切换到 MpvPlayerView/libraryname 路径
     // (ctx.window is only ever set by the libraryname-driven native surface
     // callbacks below; on the product path it stays nullptr and widSource is
@@ -1082,8 +1070,8 @@ void ApplyWindowOption(PlayerContext& ctx)
     }
     // Tag the XComponent output surface as VIDEO on the direct path so Render
     // Service routes it directly to the HWC hardware video/HDR pipeline instead
-    // of GPU/SDR composition fallback. Skip while VPE owns the output surface.
-    if (!ctx.vpe.active && !ctx.surfaceId.empty() && ctx.surfaceId != "0") {
+    // of GPU/SDR composition fallback.
+    if (!ctx.surfaceId.empty() && ctx.surfaceId != "0") {
         uint64_t sid = 0;
         try {
             sid = std::stoull(ctx.surfaceId);
@@ -1112,93 +1100,6 @@ void ApplyWindowOption(PlayerContext& ctx)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv", "wid=%{public}s source=%{public}s",
                  wid.c_str(), widSource);
     mpv_diag::Log("wid=%s source=%s", wid.c_str(), widSource);
-}
-
-// ---------------------------------------------------------------------------
-// Huawei video super-resolution (VPE detail enhancer).
-//
-// When engaged, mpv renders into the VPE input surface and the VPE instance
-// enhances the frames and forwards them to the XComponent surface (created
-// from ctx.surfaceId). Any failure — unsupported device, VPE runtime error —
-// falls back to the direct mpv -> XComponent path via ApplyWindowOption().
-// All chain state mutations run on the command loop thread.
-// ---------------------------------------------------------------------------
-void TeardownSuperResolution(PlayerContext& ctx, const char* reason);
-
-void OnVpeError(void* context, int32_t errorCode)
-{
-    // VPE internal thread: hop onto the command loop before touching state.
-    PlayerContext* ctx = static_cast<PlayerContext*>(context);
-    OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
-                 "VPE: processing error %{public}d, falling back to direct path", errorCode);
-    mpv_diag::Log("VPE processing error %d, falling back to direct path", errorCode);
-    PostCommand(*ctx, [](PlayerContext& workerCtx) {
-        TeardownSuperResolution(workerCtx, "vpe-error");
-    });
-}
-
-bool SetupSuperResolution(PlayerContext& ctx)
-{
-    if (ctx.vpe.active) {
-        return true;
-    }
-    if (ctx.surfaceId.empty() || ctx.surfaceId == "0") {
-        return false;
-    }
-    uint64_t outputSurfaceId = 0;
-    try {
-        outputSurfaceId = std::stoull(ctx.surfaceId);
-    } catch (...) {
-        return false;
-    }
-    if (!vpe_sr::StartChain(ctx.vpe, outputSurfaceId, &ctx, OnVpeError)) {
-        mpv_diag::Log("VPE setup failed, staying on direct path");
-        return false;
-    }
-    // Verify the input queue has a live consumer before mpv's Vulkan
-    // swapchain attaches to it: on firmware where the VPE service accepts
-    // every client API call but never engages the pipeline, the first
-    // requestBuffer fails and mpv would present into a dead queue (black
-    // screen). Failure tears the chain down (VPE disabled for this process)
-    // and keeps the direct path.
-    if (!vpe_sr::VerifyInputPipeline(ctx.vpe)) {
-        vpe_sr::StopChain(ctx.vpe, "input-verification-failed");
-        mpv_diag::Log("VPE input pipeline dead, staying on direct path");
-        return false;
-    }
-    // Kill the colorspace hint BEFORE the wid hot-swap: with
-    // target-colorspace-hint=yes vo_gpu-next calls pl_swapchain_colorspace_hint
-    // while the swapchain is migrating to/from the VPE input surface, and the
-    // OHOS libplacebo fork guards that path with assert(ok) in
-    // vk_sw_colorspace_hint (SIGABRT on the vo thread). VPE is SDR-only (HDR
-    // sources release the chain via the entry-layer gate), so the hint buys
-    // nothing while the chain is engaged.
-    if (ctx.initialized) {
-        SetMpvStringProperty(ctx, "target-colorspace-hint", "no", "disable colorspace hint for VPE chain");
-    }
-    mpv_diag::Log("VPE setup ok, re-routing wid to VPE input");
-    // Re-route wid: mpv now renders into the VPE input surface.
-    ApplyWindowOption(ctx);
-    return true;
-}
-
-void TeardownSuperResolution(PlayerContext& ctx, const char* reason)
-{
-    if (!ctx.vpe.active) {
-        return;
-    }
-    vpe_sr::StopChain(ctx.vpe, reason);
-    mpv_diag::Log("VPE teardown (%s), back to direct path", reason);
-    // Back to the direct XComponent surface.
-    ApplyWindowOption(ctx);
-    // Re-arm the colorspace hint only after the wid re-route was issued: mpv
-    // dispatches both property changes in order, so the VO first swaps the
-    // swapchain onto the direct surface and only then resumes hinting. The
-    // hint never runs against the destroyed VPE input surface, which is what
-    // tripped assert(ok) in the fork's vk_sw_colorspace_hint.
-    if (ctx.initialized) {
-        SetMpvStringProperty(ctx, "target-colorspace-hint", "yes", "restore colorspace hint on direct path");
-    }
 }
 
 bool EnsureMpv(PlayerContext& ctx)
@@ -1308,16 +1209,7 @@ bool EnsureMpv(PlayerContext& ctx)
         // (The earlier "very dark" result came from the hint being on but the
         // surface NOT being routed to the HDR pipeline — the missing piece was
         // SET_SOURCE_TYPE=VIDEO, now set in vo_ohos_init.)
-        // When the VPE chain engaged before mpv existed (entry calls
-        // setSuperResolutionEnabled(true) before setMedia), the VO is created
-        // directly on the VPE input surface and hinting there is both useless
-        // and the SIGABRT trigger (assert(ok) in the fork's
-        // vk_sw_colorspace_hint when the chain is later released and the wid
-        // hot-swaps). Keep the option off from the start in that case;
-        // TeardownSuperResolution re-arms it when the chain is released back
-        // to the direct path. Deferred engagement (chain starts after init)
-        // is handled by SetupSuperResolution's own hint kill.
-        SetOptionString(ctx.mpv, "target-colorspace-hint", ctx.vpe.active ? "no" : "yes");
+        SetOptionString(ctx.mpv, "target-colorspace-hint", "yes");
         // target-colorspace-hint-mode=source: tag the surface after the
         // *content's* colorspace, NOT the display capability.
         //
@@ -1446,11 +1338,6 @@ bool EnsureMpv(PlayerContext& ctx)
         LogMpvError("request log messages", Mpv().request_log_messages(ctx.mpv, "warn"));
         ObservePlaybackProperties(ctx);
         StartEventLoop(ctx);
-        // Deferred super-resolution engagement: the wanted flag may have been
-        // set before a surface existed. Re-routes wid to the VPE input surface.
-        if (ctx.superResolutionWanted.load()) {
-            SetupSuperResolution(ctx);
-        }
         SetMediaStatus(ctx, ctx.mediaUrl.empty() ? kStatusNoMedia : kStatusLoading, "mpv-initialized");
     }
 
@@ -1460,17 +1347,6 @@ bool EnsureMpv(PlayerContext& ctx)
 void DestroyMpv(PlayerContext& ctx)
 {
     fast_perf::EndPlaybackHint();
-    // Release the VPE chain (and its native windows) only. Do NOT re-route
-    // the dying mpv onto the direct surface: the wid change is async, races
-    // mpv_terminate_destroy, and the swapchain hot-swap it triggers connects
-    // the display surface without ever releasing that connection — the next
-    // chain's output connect is then refused ("Surface has been connect")
-    // while the VPE API still reports success, so the video plays black.
-    // mpv is about to be destroyed anyway; let it keep its current (VPE
-    // input) window until terminate_destroy cleans everything up.
-    if (ctx.vpe.active) {
-        vpe_sr::StopChain(ctx.vpe, "destroy");
-    }
     ctx.pendingLoad = false;
     ctx.commandLoopRunning = false;
     {
@@ -1757,15 +1633,7 @@ napi_value SetVideoSurfaceId(napi_env env, napi_callback_info info)
                 mpv_diag::Log("surface redirect old=%s new=%s (lightweight swap)",
                               previousSurfaceId.c_str(), surfaceId.c_str());
                 PostCommand(ctx, [](PlayerContext& workerCtx) {
-                    // The VPE chain's output window is bound to the previous
-                    // surfaceId: rebuild it against the new surface when wanted.
-                    const bool wanted = workerCtx.superResolutionWanted.load();
-                    TeardownSuperResolution(workerCtx, "surface-redirect");
-                    if (wanted) {
-                        SetupSuperResolution(workerCtx);
-                    } else {
-                        ApplyWindowOption(workerCtx);
-                    }
+                    ApplyWindowOption(workerCtx);
                 });
             }
             return;
@@ -1778,28 +1646,6 @@ napi_value SetVideoSurfaceId(napi_env env, napi_callback_info info)
             if (EnsureMpv(workerCtx)) {
                 ApplyWindowOption(workerCtx);
                 RunMpvCommand(workerCtx, BuildLoadFileCommand(url, requestedStartMs), "loadfile");
-            }
-        });
-    });
-    return Undefined(env);
-}
-
-napi_value SetSuperResolutionEnabled(napi_env env, napi_callback_info info)
-{
-    size_t argc = 2;
-    napi_value args[2];
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    bool enabled = false;
-    napi_get_value_bool(env, args[1], &enabled);
-    lockFor(ToString(env, args[0]), [enabled](PlayerContext& ctx) {
-        ctx.superResolutionWanted.store(enabled);
-        // Engage/release on the command loop; unsupported devices fail inside
-        // StartChain and silently keep the direct path.
-        PostCommand(ctx, [enabled](PlayerContext& workerCtx) {
-            if (enabled) {
-                SetupSuperResolution(workerCtx);
-            } else {
-                TeardownSuperResolution(workerCtx, "disabled");
             }
         });
     });
@@ -1988,11 +1834,6 @@ napi_value GetProperty(napi_env env, napi_callback_info info)
     const auto value = lockFor(ToString(env, args[0]), [&](PlayerContext& ctx) -> string {
         if (key.empty()) {
             return {};
-        }
-        // Virtual key: whether the VPE super-resolution chain is currently
-        // engaged (not just wanted) — used by the stats panel.
-        if (key == "super-resolution") {
-            return ctx.vpe.active ? "on" : "off";
         }
         if (key == "frame-drop-count" || key == "dropped-frame-count") {
             return std::to_string(ctx.frameDropCount.load());
@@ -2576,7 +2417,6 @@ napi_value Init(napi_env env, napi_value exports)
         {"isPlaying", nullptr, IsPlaying, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setVideoSurfaceSize", nullptr, SetVideoSurfaceSize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setVideoSurfaceId", nullptr, SetVideoSurfaceId, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"setSuperResolutionEnabled", nullptr, SetSuperResolutionEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDiagLogListener", nullptr, mpv_diag::SetDiagLogListener, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setHttpProxyEnv", nullptr, SetHttpProxyEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDuration", nullptr, GetDuration, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -2600,7 +2440,6 @@ napi_value Init(napi_env env, napi_value exports)
     napi_define_properties(env, exports, std::size(descriptors), descriptors);
     RegisterMuxModule(env, exports);
     RegisterHwdecProbeModule(env, exports);
-    vpe_sr::RegisterVpeProbeModule(env, exports);
     return exports;
 }
 

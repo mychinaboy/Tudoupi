@@ -108,15 +108,8 @@ export interface NativeMpvPlayerModule {
   setVideoSurfaceSize: (playerId: string, width: number, height: number) => void;
   setVideoSurfaceId: (playerId: string, surfaceId: string) => void;
   /**
-   * Enable/disable the Huawei video super-resolution chain (VPE detail
-   * enhancer): mpv re-routes its wid to the VPE input surface and VPE forwards
-   * enhanced frames to the XComponent surface. Unsupported devices silently
-   * keep the direct path. The wanted flag survives player re-creation.
-   */
-  setSuperResolutionEnabled: (playerId: string, enabled: boolean) => void;
-  /**
    * Install a process-wide native diagnostics log listener: native playback
-   * pipeline events (wid routing, VPE super-resolution chain transitions,
+   * pipeline events (wid routing,
    * mpv core warnings/errors, mpv API failures) are forwarded as plain text
    * lines to the callback on the JS thread. Pass undefined to detach.
    */
@@ -166,12 +159,6 @@ export interface NativeMpvPlayerModule {
    * legacy full list rather than disabling hwdec.
    */
   getHwdecCodecsWhitelist: () => string;
-  /**
-   * Cached device probe: whether the Huawei Video Processing Engine detail
-   * enhancer (video super-resolution) is available. false on unsupported
-   * devices and the x86_64 emulator stub.
-   */
-  probeVideoSuperResolution: () => boolean;
   command: (playerId: string, args: string[]) => void;
   registerDirectStream: (specJson: string) => string;
   registerHlsStream: (specJson: string) => string;

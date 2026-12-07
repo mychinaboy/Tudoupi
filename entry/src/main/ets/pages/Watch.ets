@@ -18,7 +18,7 @@ import { FRAGMENT_FIXTURE, FRAGMENT_SOURCE, FRAGMENT_VIDEO_ID, NativeControlPlay
 import { ProxyHttp } from '../network/ProxyHttp';
 import { util } from '@kit.ArkTS';
 import { KeyCode } from '@kit.InputKit';
-import { VideoDownload } from '../player/VideoDownload';
+import { SabrDownloadSource, VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { WatchHistory } from '../player/WatchHistory';
 import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
@@ -27,26 +27,34 @@ import { probeVideoHwDecoders } from '@yourpipe/libmpv-napi';
 import { HdrSupport } from '../player/HdrSupport';
 import { StoryboardThumbnails } from '../player/StoryboardThumbnails';
 import { findActiveSubtitleText, parseJson3Subtitles, SubtitleCue } from '../player/SubtitleParser';
-import { buildYoutubeCookie, fetchSubtitleTracks, fetchTrackCues, pickSubtitleTrack, pickOriginalTrack, SubtitleTrack, subtitleTrackLabel } from '../player/SubtitleTracks';
+import { buildYoutubeCookie, detectOriginalTrackLanguage, fetchSubtitleTracks, fetchTrackCues, isSameSubtitleLanguage, pickSubtitleTrack, pickOriginalTrack, SubtitleTrack, subtitleTrackLabel } from '../player/SubtitleTracks';
 import { translateSubtitleCues } from '../player/SubtitleTranslator';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
-import { WatchParams } from '../catalog/Models';
+import { WatchParams, viewsSeedFromStats } from '../catalog/Models';
 import { ShortsCounts } from '../feed/ShortsFeed';
-import { decodeWatchComments, decodeWatchDetails, readWatchComments, readWatchDetails, readWatchReplies, RelatedVideo,
+import { decodeWatchComments, decodeWatchDetails, readCommentsDiag, readWatchComments, readWatchDetails,
+  readWatchReplies, readWatchViewsText, RelatedVideo,
   postWatchComment, postWatchReply, requestWatchComments, toggleWatchAction, toggleWatchSubscribe, watchCommentAction,
   WatchCommentsPage, WatchDetails, WebComment }
   from '../player/WatchDetails';
+import { clearNextRelayTransport, CommentWriteActions, fetchNativeCommentPage, fetchNativeWatchDetails,
+  InnertubeSession, loadInnertubeSession, nativeCreateComment, nativeCreateCommentReply,
+  nativePerformCommentAction, NextRelayTransport, performNativeVideoLike, setNextRelayTransport,
+  VideoLikeParams, WEB_CLIENT_VERSION, WEB_KEY } from '../player/InnertubeNext';
 import { HomeCache } from '../feed/HomeCache';
-import { googleLanguageOf, translateCommentBatch } from '../player/CommentTranslate';
+import { googleLanguageOf, translateCommentBatch, translateLongText } from '../player/CommentTranslate';
 import { decodeLiveChatResult, decodeLiveChatToken, decodeLiveViewerCount, fetchLiveChat, LiveChatMessage,
   LiveChatPage, readLiveChatContinuation, readLiveViewerCount, sendLiveChatMessage } from '../player/LiveChat';
 import { PIP_FRAME_SCRIPT, PIP_ORIGINS } from '../player/PictureInPicture';
 import { isImmersiveMaterialSupported } from '../utils/ImmersiveCompat';
-import { decodePlayer, playerPage, PlayerState, READ_PLAYER, StreamVideoFormat } from '../player/OfficialPlayer';
+import { decodePlayer, playerPage, PlayerState, READ_PLAYER, SabrPrewarmSeed, StreamVideoFormat } from '../player/OfficialPlayer';
 import { runDirectLinkProbeOnce, ProbeWebViewBridge, PLAYER_CAPTURE_HOOK_SCRIPT, SabrStreamSession,
-  SabrVideoSpec, UmpPageReqDiag, sabrDecodeSeed } from '../player/DirectLinkProbe';
+  SabrVideoSpec, SabrSeedFormat, sabrSeedFormats, UmpPageReqDiag, sabrDecodeSeed,
+  umpBodyBytes, umpSessionKey, sabrSynthSeedFromCont } from '../player/DirectLinkProbe';
+import { cachedShortsMedia, ShortsMediaCacheWriter, ShortsReplaySession, StreamSession } from '../player/ShortsMediaCache';
+import { MseCaptureSession } from '../player/MseCaptureSession';
 
 const TAG = 'VideoLink';
 const BACKGROUND = '#000000';
@@ -104,6 +112,12 @@ export class WatchNavigation {
   owner: string = '';
 }
 
+/** 中继 fetch 轮询取回的 {s: HTTP 状态, b: 响应 body}。 */
+interface RelayFetchResult {
+  s: number;
+  b: string;
+}
+
 const SABR_QUALITY_ORDER: string[] = [
   'highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'
 ];
@@ -132,10 +146,35 @@ function sabrVideoItagOf(quality: string): number {
   }
 }
 
+/** pillAction 的单参数：@Builder 按引用传递（直接传对象字面量）才能获得状态驱动的 UI 刷新。 */
+interface PillActionOption {
+  symbol: Resource;
+  label: string;
+  spoken: string;
+  active: boolean;
+  run: () => void;
+}
+
 interface QualitySelection {
   quality: string;
   fps: number;
   hdr: number; // -1 = 未指定, 0 = SDR, 1 = HDR
+}
+
+/** captureSabrSeed 的产出：归属判定后的 UMP init 种子及其接受路径。 */
+interface SabrSeedPick {
+  seed: Uint8Array;
+  url: string;
+  matched: boolean;
+  via: string;
+}
+
+/** consumePrewarmSeed 的产出：预热种子 pick + 交接的页 UA/全片时长/捕获时刻。 */
+interface SabrPrewarmHit {
+  pick: SabrSeedPick;
+  ua: string;
+  durMs: number;
+  at: number;
 }
 
 function normalizeFpsBucket(fps: number): number {
@@ -162,7 +201,9 @@ function parseQualityChoice(value: string): QualitySelection {
     const hdr = parts[3] === '1' ? 1 : (parts[3] === '0' ? 0 : -1);
     return { quality, fps, hdr };
   }
-  return { quality: value && value !== 'auto' ? value : 'hd1080', fps: 0, hdr: -1 };
+  // 「自动」不选具体档位：起播固定 720p（首段更小、起播更快），
+  // 起播后由 trackAutoQualityUpgrade 稳定升档到 1080p。
+  return { quality: value && value !== 'auto' ? value : 'hd720', fps: 0, hdr: -1 };
 }
 
 function baseQualityOf(value: string): string {
@@ -527,7 +568,6 @@ export struct WatchPage {
   @State statsResolution: string = '';
   @State statsDecoder: string = '';
   @State statsHdr: string = '';
-  @State statsSuperResolution: string = '';
   @State statsPanelX: number = 12;
   @State statsPanelY: number = 48;
   @State statsPanelHeight: number = 0;
@@ -548,6 +588,11 @@ export struct WatchPage {
   @State usingDirectPlayer: boolean = false;
   @State fullscreen: boolean = false;
   @State videoControlsVisible: boolean = false;
+  // 全屏/沉浸 shorts（layoutFullScreen）时窗口延伸到状态栏与摄像头挖孔之下，
+  // 头部菜单栏需按避让区（状态栏/挖孔高度）下移，避免被挖孔遮挡。
+  @State headerInsetVp: number = 0;
+  private avoidWindow?: window.Window;
+  private onHeaderAvoidChange = (): void => this.updateHeaderInset();
   @State availableHeight: number = 0;
   @State availableWidth: number = 0;
   private shortsWindowActive: boolean = false;
@@ -559,7 +604,15 @@ export struct WatchPage {
   @State rates: number[] = [1];
   @State captionSize: number = -9;
   @State captionsRequested: boolean = false;
-  @State subtitlesEnabled: boolean = AppStorage.get<boolean>('subtitlesEnabled') !== false;
+  @State subtitlesEnabled: boolean = AppStorage.get<boolean>('subtitlesEnabled') === true;
+  /** 外语视频自动开启的字幕（仅当前视频，不写回用户偏好）。 */
+  @State subtitleAutoOn: boolean = false;
+  /** 字幕拖动偏移（上移/横移，会话内跨视频保留）。 */
+  @State subtitleLift: number = AppStorage.get<number>('subtitleLift') ?? 0;
+  @State subtitleOffsetX: number = AppStorage.get<number>('subtitleOffsetX') ?? 0;
+  private subtitleLiftDragOrigin: number = 0;
+  private subtitleOffsetXDragOrigin: number = 0;
+  private subtitleDragging: boolean = false;
   @State subtitleTracks: SubtitleTrack[] = [];
   @State subtitleCues: SubtitleCue[] = [];
   @State subtitleText: string = '';
@@ -576,21 +629,29 @@ export struct WatchPage {
   @State channel: string = '';
   @State channelAvatar: string = '';
   private channelPath: string = '';
+  /** UP 主订阅数文案（"21.5m subscribers"），空串 = 未知。 */
+  @State subscriberCount: string = '';
   @State description: string = '';
-  @State descriptionOpen: boolean = false;
   @State subscribed: boolean = false;
   @State disliked: boolean = false;
   @State liveChat: boolean = false;
+  /** liveChat 所述视频 id：防串台（上个视频的陈旧直播标记误伤当前 VOD 的 SABR 路径）。 */
+  private liveChatForId: string = '';
   @State related: RelatedVideo[] = [];
   @State views: string = '';
   @State likes: string = '';
   @State liked: boolean = false;
   @State likeBusy: boolean = false;
   @State feedback: string = '';
-  @State downloadMounted: boolean = false;
+  @State downloading: boolean = false;
   @State downloadPercent: number = 0;
-  private downloadController: webview.WebviewController = new webview.WebviewController();
   private videoDownload?: VideoDownload;
+  // 原生下载上下文：起播成功的 SABR 种子/UA/规格留存，下载时开独立 to-EOF 会话。
+  private sabrDlSeed?: Uint8Array;
+  private sabrDlUrl: string = '';
+  private sabrDlUa: string = '';
+  private sabrDlSpec?: SabrVideoSpec;
+  private sabrDlVideoId: string = '';
   @State @Watch('onCommentsListChanged') comments: WebComment[] = [];
   @State commentsOpen: boolean = false;
   @State infoTab: number = 0;
@@ -624,6 +685,10 @@ export struct WatchPage {
   @State liveSendBusy: boolean = false;
   @State liveSendFeedback: string = '';
   @State liveViewers: string = '';
+  // 竖屏直播（画面宽高比 <1 的直播）：进入抖音式全屏沉浸布局。
+  @State livePortrait: boolean = false;
+  private livePortraitPrompted: boolean = false;
+  private livePortraitVideoId: string = '';
   private liveChatContinuation: string = '';
   private liveReloadContinuation: string = '';
   private liveChatVideoId: string = '';
@@ -633,6 +698,9 @@ export struct WatchPage {
   private liveFailures: number = 0;
   private liveReconnects: number = 0;
   private liveViewersReadAt: number = 0;
+  // 普通视频“N人正在观看”并发徽标轮询（30s，读隐藏页 DOM，零网络）；直播走 liveViewers 15s 路径。
+  private watchingViewsTimer: number = -1;
+  private watchingViewsVideoId: string = '';
   private liveChatScroller: Scroller = new Scroller();
   private liveChatSenderController: webview.WebviewController = new webview.WebviewController();
   @State liveChatSenderReady: boolean = false;
@@ -640,8 +708,8 @@ export struct WatchPage {
   @State titleShowOriginal: boolean = false;
   @State descriptionTranslation: string = '';
   @State descriptionShowOriginal: boolean = false;
-  @StorageLink('autoTranslate') @Watch('onAutoTranslateChanged') autoTranslate: boolean = true;
-  private titleTranslationBusy: boolean = false;
+  @StorageLink('autoTranslate') @Watch('onAutoTranslateChanged') autoTranslate: boolean = false;
+  @State titleTranslationBusy: boolean = false;
   private titleTranslatedSource: string = '';
   private descriptionTranslatedSource: string = '';
   private translationQueue: WebComment[] = [];
@@ -684,6 +752,31 @@ export struct WatchPage {
   private detailsReady: boolean = false;
   private subscribeDomStale: boolean = false;
   private videoAspectKnown: boolean = false;
+  // 去 web M1：原生 Innertube /next 的评论 continuation 状态（无 token 时回退 Web 轮询）。
+  private nativeCommentsToken: string = '';
+  private nativeCommentsNextToken: string = '';
+  private nativeReplyTokens: Record<string, string> = {};
+  private nativeDetailsRunning: boolean = false;
+  private nativeDetailsVideoId: string = '';
+  // 去 web M2：登录态写操作——会话（cookie+SAPISIDHASH）、评论 id → 写参数、发评参数。
+  private nativeSession: InnertubeSession | undefined = undefined;
+  private nativeWriteVideoId: string = '';
+  private nativeWriteActions: Record<string, CommentWriteActions> = {};
+  private nativeCreateParams: string = '';
+  // /next 中继：宿主 details WebView（非隐身、同源、登录态），读写优先页面内同源 fetch。
+  private relayTransport: NextRelayTransport | undefined = undefined;
+  private relaySeq: number = 0;
+  private nativeDetailsRelayRetriedId: string = '';
+  private nativeRelayRetryPendingId: string = '';
+  // 批4：Shorts 中继可用标记——/watch 302 到 /shorts 后 detailsReady 恒 false，
+  // 但页面仍是 www.youtube.com 同源，relay 只认 relayReady。
+  private relayReady: boolean = false;
+  // 批4：Shorts 原生点赞参数（/next 下发）；双击快进退与提示闪现。
+  private nativeLikeParams: VideoLikeParams | undefined = undefined;
+  private shortsTapAt: number = 0;
+  private shortsTapShowTimer: number = -1;
+  private shortsSeekHintTimer: number = -1;
+  @State private shortsSeekHint: string = '';
 
   private params?: WatchParams;
   private origin: string = EMBED_ORIGIN;
@@ -716,12 +809,27 @@ export struct WatchPage {
   private sourceIdled: boolean = false;
   private retriedNativePlayback: boolean = false;
   private nativeLoadRetries: number = 0;
+  // 启动链路打点（StartupMetrics 日志）：各阶段时刻，均相对 openLink；0=未发生。
+  // 同时充当 pollPlayer 墙钟预算的基准（metricsOpenAt），轮询提速后所有放弃/
+  // 判定阈值改按墙钟换算，脏/净 IP 下预算与 500ms 时代完全一致。
+  private metricsOpenAt: number = 0;
+  private metricsAttachAt: number = 0;
+  private metricsWebPlayAt: number = 0;
+  private metricsSeedAt: number = 0;
+  private metricsRelayAt: number = 0;
+  private metricsMpvAt: number = 0;
+  private metricsFrameAt: number = 0;
+  private metricsLogged: boolean = false;
+  private metricsOpenedOnce: boolean = false;
   private liveQualityAdjusted: boolean = false;
   private liveBufferSince: number = 0;
   private liveBufferEpisodes: number[] = [];
   private liveQualityAt: number = 0;
   private liveStallTime: number = -1;
   private liveStallSince: number = 0;
+  /** 自动档升档状态：upgraded=本会话已升/不再升；stableAt=连续稳定起播时刻。 */
+  private autoQualityUpgraded: boolean = false;
+  private autoQualityStableAt: number = 0;
   private playerLoadRetries: number = 0;
   private playerRetryTimer: number = -1;
   @State initialLoadDone: boolean = false;
@@ -744,10 +852,31 @@ export struct WatchPage {
   private relayTimelineBase: number = 0;
   private relaySuppressed: boolean = false;
   // SABR 原生会话（M2）：rolling 模式优先数据源；失败回落 MSE JS 探针路径。
-  private sabrSession?: SabrStreamSession;
+  private mediaSession?: StreamSession;
   private sabrFailed: boolean = false;
   private sabrStarting: boolean = false;
   private pumpingSabr: boolean = false;
+  // 时长可信标记：页面播放器/本地文件/shorts 页读取/replay meta 的时长=可信；
+  // mpv 对增长中继报出的 demuxer 时长只是已发布分片窗口，不可经 updateDurationMs
+  // 灌入近尾判定（会把 finalizeIfEnded 提前触发：提前 EOF、磁盘缓存截断）。
+  private durationTrusted: boolean = false;
+  // shorts 跨实例带宽握手（AppStorage 键 shortsStreamHold=正在批量下载的 videoId）：
+  // 本实例持有=true。v2.1.2：页面加载/种子捕获并行，仅 session 批量取流按握手
+  // 串行（pumpMediaSession 发布/等待；降级即解除，余量让给前向预取）。
+  private shortsHoldActive: boolean = false;
+  // v2.1.3 本实例 SABR 整片下载处于挂起态（捕获 boost 让渡 / standby 启动窗口
+  // 自限 / 降级）：pumpMediaSession 据此避免重复 suspend/resume，晋升或 hold
+  // 空闲时恢复续传。
+  private shortsBulkSuspended: boolean = false;
+  // Pattern-B 合成种子（cas 永不到来、以 cont 证据合成 init）已试败：本会话不再合成。
+  private sabrSynthFailed: boolean = false;
+  // 已试过合成的 cont URL（缺 uconf/ctx 的 cont 不重试；新 cont 到来仍有合成机会）。
+  private sabrSynthTriedUrls: Set<string> = new Set<string>();
+  // shorts SABR 有界重试：/shorts 页无 JS 探针兜底，SABR 一败该视频将永远无法
+  // 播放（实测空 UMP 响应/种子迟迟不出现/会话被中止均为瞬态，重试可恢复）。
+  // sabrRetryCount 上限内按退避重试；晋升（用户实际滑到）时预算重置。
+  private sabrRetryCount: number = 0;
+  private sabrRetryAt: number = 0;
   // 已用作 SABR 种子的捕获 URL：排除旧会话 init POST（SPA 换视频后数组仍残留）。
   private sabrSeedUrls: Set<string> = new Set<string>();
   // 开播后 JS 探针喂流抑制窗口截止：给 SABR 会话留出确定性拿 relay 槽的时间
@@ -767,6 +896,8 @@ export struct WatchPage {
   private foregroundHandoffAt: number = 0;
   private playbackStarted: boolean = false;
   private nextStarted: boolean = false;
+  // 本实例原生播放过（被切走时在播）：再次晋升时 shorts 需从头重播。
+  private shortWasCurrent: boolean = false;
   private pipSequence: number = 0;
   private artworkUrl: string = '';
   private mediaArtwork?: image.PixelMap;
@@ -777,6 +908,9 @@ export struct WatchPage {
   private webRenderInactive: boolean = false;
 
   aboutToAppear(): void {
+    // 首个视频的启动打点 t0：页面创建（用户感知起点）。openLink 仅在其后
+    // 的打开（切视频/重试）重置 t0，保证 attach 阶段（controller 附着）可量化。
+    this.metricsOpenAt = Date.now();
     const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (hostContext) {
       this.cache = new HomeCache(hostContext);
@@ -793,12 +927,35 @@ export struct WatchPage {
     const fragmentMode = AppStorage.get<string>('mseSource');
     this.title = fragmentMode === 'youtube' ? 'Big Buck Bunny · © Blender Foundation · CC BY 3.0' :
       this.params?.title || '';
+    this.views = viewsSeedFromStats(this.params?.views ?? '');
     if (!this.standby) {
       this.activatePlaybackContext();
     }
     if (this.params?.kids) {
       this.origin = 'https://www.youtube-nocookie.com';
     }
+    const nativeDetailsId = this.params?.id ?? '';
+    // shorts standby 预热实例同样加载原生 /next：标题翻译（scheduleTitleTranslation）
+    // 在预热期即开始，晋升到本视频时译文已就绪——短视频单条停留只有十几秒，
+    // 晋升后才开始翻译往往来不及显示；同时标题/频道/点赞数也提前就绪。
+    if ((!this.standby || this.initialVideo.shorts) && nativeDetailsId.length === 11 && !this.params?.localPath) {
+      // 批4：Shorts 同样加载原生 /next（标题/观看数/评论 token/点赞参数；
+      // /watch 被 302 到 /shorts，DOM 兜底不可用，relay 就绪后重试）。
+      this.loadNativeWatchDetails(nativeDetailsId);
+    }
+    if (this.standby && this.initialVideo.shorts && this.title.trim().length > 0) {
+      // 预热期即翻译 feed 标题（无网络取详情成本，仅一次翻译请求）：
+      // 晋升到本视频时译文已就绪——短视频单条停留只有十几秒，晋升后才开始
+      // 翻译往往来不及显示。晋升后 /next 标题与 feed 标题一致则不重复翻译。
+      this.scheduleTitleTranslation();
+    }
+    // /next 中继注册：details WebView 就绪后读写优先页面内同源 fetch（原生 http 在设备上被 400）。
+    const transport: NextRelayTransport = {
+      postInnertube: (path: string, payload: string,
+        session: InnertubeSession | undefined): Promise<string> => this.relayPostInnertube(path, payload, session)
+    };
+    this.relayTransport = transport;
+    setNextRelayTransport(transport);
     if (AppStorage.get<boolean>('enableDirectLinkProbe') === true) {
       const bridge: ProbeWebViewBridge = {
         post: (url: string, jsonBody: string): Promise<string> => this.postViaMainWebView(url, jsonBody, 'dlPost'),
@@ -808,6 +965,11 @@ export struct WatchPage {
       };
       runDirectLinkProbeOnce(this.params?.id ?? '', bridge);
     }
+    window.getLastWindow(this.getUIContext().getHostContext() as common.UIAbilityContext).then(mainWindow => {
+      this.avoidWindow = mainWindow;
+      mainWindow.on('avoidAreaChange', this.onHeaderAvoidChange);
+      this.updateHeaderInset();
+    }).catch(() => {});
   }
 
   private activatePlaybackContext(): void {
@@ -866,6 +1028,9 @@ export struct WatchPage {
       } catch (_) {
         // The web controller may not be attached (local playback).
       }
+      // 降级即视为曾为当前（含冷晋升后 mpv 未起播即被切走）：pump 门与
+      // tryStartSabrSession 据此停掉后台补流/重试，首轮整片下载不再抢前向预取带宽。
+      this.shortWasCurrent = true;
       if (this.nativeVisible && native?.isActive()) {
         this.onShortProgress(this.initialVideo.id, native.currentTime());
         native.setPlayingFromSession(false);
@@ -873,11 +1038,44 @@ export struct WatchPage {
           native.setBackgroundPlayback(undefined);
         }
       }
+      // 降级即解除带宽握手并停止后台补流（pump 门按 shortWasCurrent 关闭）：
+      // 未下载完的余量留给重新晋升时恢复，带宽让给前向预取。
+      this.releaseShortsStreamHold();
+      if (this.initialVideo.shorts) {
+        // 挂起在飞的首轮/续流轮（C++ 侧 abort，保留中继缓冲）；回滑晋升 resume 恢复。
+        if (this.sabrLike()) {
+          this.sabrLike()?.suspendDownload();
+          this.shortsBulkSuspended = true;
+        }
+      }
       this.backgroundPlayback?.close();
       this.backgroundPlayback = undefined;
       return;
     }
     this.activatePlaybackContext();
+    if (this.initialVideo.shorts) {
+      // 晋升（含回滑曾为当前的实例）：恢复挂起的后台下载，pump 从上次 publishedVideoEnd 续传。
+      this.sabrLike()?.resumeDownload();
+      this.shortsBulkSuspended = false;
+    }
+    if (this.initialVideo.shorts && this.sabrFailed && !this.sabrLike()) {
+      // 晋升（用户实际滑到本视频）：SABR 重试预算重置。预热期退避可能已耗尽，
+      // 晋升后页面获得前台资源，页内播放器更可能产出种子，值得再给一轮重试。
+      this.sabrRetryCount = 0;
+      this.sabrRetryAt = 0;
+      // 唤醒页内播放器产出 UMP 种子：失败实例无原生会话，页内 <video> 是
+      // 重试捕获唯一的种子来源。
+      this.resumeShortsPagePlayer();
+      hilog.info(0x0, TAG, 'SABR retry budget refreshed on promote');
+    }
+    // 批4：晋升即夺回全局中继注册（后 stage 的 standby 实例覆盖过），原生详情走本实例。
+    if (this.relayTransport) {
+      setNextRelayTransport(this.relayTransport);
+    }
+    const nativeDetailsId = this.params?.id ?? '';
+    if (nativeDetailsId.length === 11 && !this.params?.localPath) {
+      this.loadNativeWatchDetails(nativeDetailsId);
+    }
     if (!this.usesNativePlayback()) {
       // 预加载的下一个短视频切入时：恢复声音并起播（由 pollPlayer 就绪后触发）。
       this.pendingUnmute = true;
@@ -891,7 +1089,19 @@ export struct WatchPage {
     if (native instanceof MpvControlPlayer && native.isActive()) {
       native.setBackgroundPlayback(this.backgroundPlayback);
       this.requestedAutoplay = true;
+      if (this.initialVideo.shorts && this.shortWasCurrent) {
+        // 滑回已播过的 short：一律从头重播（YouTube 行为），不留在上次位置/片尾。
+        // nextStarted 一并复位，重播到结尾仍能自动切下一条。
+        if (native.seekTo(0, false)) {
+          this.playbackTime = 0;
+          this.nextStarted = false;
+        }
+      }
       native.setPlayingFromSession(true);
+      if (this.metricsOpenAt > 0) {
+        hilog.info(0x0, 'StartupMetrics', 'shorts promote buffered=%{public}s at +%{public}d ms',
+          `${this.nativeVisible}`, Date.now() - this.metricsOpenAt);
+      }
       this.publishMediaPresentation();
       if (this.nativeVisible) {
         this.onPlaybackReady(this.initialVideo.id);
@@ -906,10 +1116,17 @@ export struct WatchPage {
     if (!this.standby) {
       this.onVideoAspect(this.videoAspect);
       this.syncShortsWindow();
+      this.syncLivePortrait();
     }
   }
 
   aboutToDisappear(): void {
+    this.avoidWindow?.off('avoidAreaChange', this.onHeaderAvoidChange);
+    this.avoidWindow = undefined;
+    if (this.relayTransport) {
+      clearNextRelayTransport(this.relayTransport);
+      this.relayTransport = undefined;
+    }
     if (this.initialVideo.shorts && !this.standby && this.navigation.owner === this.initialVideo.id) {
       this.shortsWindowActive = false;
       if (this.fullscreen) {
@@ -941,6 +1158,12 @@ export struct WatchPage {
     this.resetCommentTranslations();
     clearTimeout(this.controlsTimer);
     clearTimeout(this.playerTapTimer);
+    clearTimeout(this.shortsTapShowTimer);
+    clearTimeout(this.shortsSeekHintTimer);
+    this.shortsTapShowTimer = -1;
+    this.shortsSeekHintTimer = -1;
+    this.shortsTapAt = 0;
+    this.shortsSeekHint = '';
     this.stopStatsPolling();
     this.stopDisplaySync();
     this.storyboard?.clear();
@@ -1004,6 +1227,7 @@ export struct WatchPage {
       clearTimeout(this.detailTimer);
       this.detailTimer = -1;
     }
+    this.stopWatchingViewsTimer();
   }
 
   private beginDetails(): void {
@@ -1041,6 +1265,140 @@ export struct WatchPage {
     }
   }
 
+  /**
+   * 去 web M1：原生 Innertube /next 读观看页元数据（标题/观看数/点赞/简介/频道/相关视频）
+   * 与评论 section continuation token，入口即触发，先于 WebView 就绪出数据。
+   * M2：登录会话（cookie+SAPISIDHASH）随视频加载刷新一次并随读请求携带。
+   * 原生只读：订阅/点赞状态沿用当前值防竞态清空；失败静默，Web 轮询兜底。
+   */
+  private loadNativeWatchDetails(id: string): void {
+    if (this.nativeDetailsRunning || this.nativeDetailsVideoId === id) {
+      return;
+    }
+    this.nativeDetailsRunning = true;
+    this.nativeDetailsVideoId = id;
+    // M2：换视频清写参数（createCommentParams 绑定视频 id，跨视频复用会发错处）。
+    if (this.nativeWriteVideoId !== id) {
+      this.nativeWriteVideoId = id;
+      this.nativeWriteActions = {};
+      this.nativeCreateParams = '';
+      this.nativeLikeParams = undefined;
+    }
+    this.nativeSession = loadInnertubeSession();
+    const hl = AppStorage.get<string>('contentLanguage') || '';
+    const gl = AppStorage.get<string>('contentRegion') || '';
+    fetchNativeWatchDetails(id, hl, gl, this.nativeSession).then(result => {
+      this.nativeDetailsRunning = false;
+      if (!result) {
+        // 设备原生 http 对 youtubei 一律 400：details WebView 就绪（或即将就绪）时经中继重试一次。
+        if (this.params?.id === id) {
+          this.scheduleNativeDetailsRelayRetry(id);
+        }
+        return;
+      }
+      if (this.params?.id !== id) {
+        return;
+      }
+      this.nativeCommentsToken = result.commentsToken;
+      this.nativeCommentsNextToken = '';
+      this.nativeReplyTokens = {};
+      this.nativeLikeParams = result.likeParams;
+      const details = result.details;
+      // 订阅态：/next 服务端按登录态渲染的布尔优先（免等 Web DOM 水合，已订阅秒显）；
+      // 响应无该字段（合作视频/未登录无按钮）时沿用当前值防竞态清空。
+      details.subscribed = result.serverSubscribed === undefined ? this.subscribed : result.serverSubscribed;
+      details.liked = this.liked;
+      details.disliked = this.disliked;
+      this.showDetails(details);
+      hilog.info(0x0, TAG, 'Native watch details: related=%{public}d commentsToken=%{public}s channel=%{public}s avatar=%{public}s',
+        details.related.length, result.commentsToken.length > 0 ? 'yes' : 'no', details.channel,
+        details.channelAvatar.length > 0 ? 'yes' : 'no');
+      if (this.commentsOpen && this.comments.length === 0) {
+        this.restoreComments(this.replyParent);
+      }
+    }).catch(() => {
+      this.nativeDetailsRunning = false;
+    });
+  }
+
+  /** 原生首轮 /next 失败后安排中继重试：WebView 已就绪立即重试，否则挂起待 onPageEnd。 */
+  private scheduleNativeDetailsRelayRetry(id: string): void {
+    if (this.nativeDetailsRelayRetriedId === id) {
+      return;
+    }
+    this.nativeDetailsRelayRetriedId = id;
+    if (this.detailsReady || this.relayReady) {
+      this.nativeDetailsVideoId = '';
+      this.loadNativeWatchDetails(id);
+    } else {
+      this.nativeRelayRetryPendingId = id;
+    }
+  }
+
+  /** details WebView onPageEnd：消费挂起的中继重试（首轮原生 /next 失败且页面尚未就绪时）。 */
+  private retryNativeDetailsViaRelay(): void {
+    if (this.nativeRelayRetryPendingId.length > 0 && this.nativeRelayRetryPendingId === this.params?.id) {
+      const id = this.nativeRelayRetryPendingId;
+      this.nativeRelayRetryPendingId = '';
+      this.nativeDetailsVideoId = '';
+      // 批4：Shorts 三实例共享全局中继，后 stage 的 standby 实例会覆盖注册；
+      // 消费自己挂起的重试前夺回注册，保证 fetch 走本实例已就绪的同源页。
+      if (this.relayTransport) {
+        setNextRelayTransport(this.relayTransport);
+      }
+      this.loadNativeWatchDetails(id);
+    }
+  }
+
+  /**
+   * /next 读写中继：在 details WebView（www.youtube.com 同源、登录态）页面上下文 fetch。
+   * runJavaScript 不等待 Promise：fetch 结果写入 window 变量后轮询取回（约 15s 超时）。
+   */
+  private async relayPostInnertube(path: string, payload: string,
+    session: InnertubeSession | undefined): Promise<string> {
+    // 批4：Shorts 的 /shorts 页同样可作同源中继宿主（relayReady），不必等 watch DOM。
+    if (!this.detailsReady && !this.relayReady) {
+      throw new Error('relay host not ready');
+    }
+    const token = 'tdRelay' + (this.relaySeq++);
+    const authPart = session && session.authorization.length > 0
+      ? `,'Authorization':${JSON.stringify(session.authorization)}` : '';
+    const kick = `(window.${token}='',` +
+      `fetch('/youtubei/v1/${path}?key=${WEB_KEY}&prettyPrint=false',` +
+      `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json',` +
+      `'X-Youtube-Client-Name':'1','X-Youtube-Client-Version':'${WEB_CLIENT_VERSION}'${authPart}},` +
+      `body:${JSON.stringify(payload)}})` +
+      `.then(r=>r.text().then(t=>{window.${token}=JSON.stringify({s:r.status,b:t})}))` +
+      `.catch(e=>{window.${token}=JSON.stringify({s:0,b:String(e&&e.message||e)})}),'kicked')`;
+    await this.detailsController.runJavaScript(kick).catch((error: BusinessError) => Promise.reject(error));
+    for (let i = 0; i < 75; i++) {
+      await new Promise<void>(resolve => { setTimeout(resolve, 200); });
+      const result = await this.detailsController.runJavaScriptExt(`window.${token}`)
+        .catch((error: BusinessError) => Promise.reject(error));
+      if (result.getType() !== webview.JsMessageType.STRING) {
+        continue;
+      }
+      let text = '';
+      try {
+        text = result.getString();
+      } catch (error) {
+        const err = error as BusinessError;
+        throw new Error(err.message ?? String(error));
+      }
+      if (text.startsWith('"')) {
+        text = JSON.parse(text) as string;
+      }
+      if (text.length > 0) {
+        const relayResult = JSON.parse(text) as RelayFetchResult;
+        if (relayResult.s === 200) {
+          return relayResult.b;
+        }
+        throw new Error('http ' + relayResult.s.toString() + ' ' + relayResult.b.substring(0, 160));
+      }
+    }
+    throw new Error('relay timeout ' + path);
+  }
+
   private showDetails(details: WatchDetails): void {
     this.title = details.title || this.title;
     if (details.storyboard && this.params?.id && this.storyboardVideoId !== this.params.id) {
@@ -1048,25 +1406,32 @@ export struct WatchPage {
       this.storyboard = new StoryboardThumbnails(details.storyboard);
       this.storyboardVideoId = this.params.id;
     }
-    this.channel = details.channel;
+    this.channel = details.channel || this.channel;
     if (details.channelPath && isNativeBrowsePath(details.channelPath)) {
       this.channelPath = details.channelPath;
     }
     if (details.channelAvatar) {
       this.channelAvatar = details.channelAvatar;
     }
+    if (details.subscriberCount) {
+      this.subscriberCount = details.subscriberCount;
+    }
     this.updateMediaArtwork();
-    this.description = details.description;
+    this.description = details.description || this.description;
     this.scheduleTitleTranslation();
     this.subscribed = this.subscribeDomStale ? this.subscribed : details.subscribed;
     this.disliked = details.disliked;
+    this.liveChatForId = this.params?.id ?? '';
     if (this.liveChat !== details.liveChat) {
       this.liveChat = details.liveChat;
       this.infoTabsIndex = this.indexOfInfoTab(this.infoTab);
       this.infoTabBarController.syncSettledIndex(this.infoTabsIndex);
     }
-    this.related = details.related;
+    if (details.related.length > 0) {
+      this.related = details.related;
+    }
     this.views = details.views || this.views;
+    this.syncWatchingViewsTimer();
     if (details.videoAspect > 0 && Number.isFinite(details.videoAspect)) {
       this.videoAspectKnown = true;
       this.videoAspect = details.videoAspect;
@@ -1079,6 +1444,7 @@ export struct WatchPage {
       this.comments = details.comments;
     }
     this.maybeStartLiveChat();
+    this.syncLivePortrait();
   }
 
   private stopComments(): void {
@@ -1099,6 +1465,28 @@ export struct WatchPage {
       return;
     }
     this.startLiveChat();
+  }
+
+  /** 竖屏直播沉浸：直播 + 画面宽高比 <1 时自动进入抖音式全屏；每个视频仅自动进入一次。 */
+  private syncLivePortrait(): void {
+    const portrait = this.liveChat && this.videoAspectKnown && this.videoAspect > 0 &&
+      this.videoAspect < 1 && !this.initialVideo.shorts && !this.params?.localPath;
+    if (portrait !== this.livePortrait) {
+      this.livePortrait = portrait;
+    }
+    if (this.livePortrait && !this.livePortraitPrompted && !this.fullscreen && !this.minimized &&
+      !this.standby && !this.systemPip) {
+      this.livePortraitPrompted = true;
+      this.nativeFullscreen = true;
+      this.setFullscreen(true);
+    }
+  }
+
+  /** 竖屏直播沉浸模式下抖音式底部聊天入口是否显示（控件/菜单/面板让位）。 */
+  private livePortraitBarActive(): boolean {
+    return this.livePortrait && this.fullscreen && this.liveChat && !this.minimized &&
+      !this.standby && !this.systemPip && !this.videoControlsVisible && !this.officialControls &&
+      !this.usingDirectPlayer && !this.liveChatOpen && !this.commentsOpen && !this.playerError;
   }
 
   private startLiveChat(): void {
@@ -1370,7 +1758,7 @@ export struct WatchPage {
   }
 
   private liveOverlayMessages(): LiveChatMessage[] {
-    return this.liveMessages.slice(-3);
+    return this.liveMessages.slice(this.livePortrait && this.fullscreen ? -6 : -3);
   }
 
   private liveAuthorPrefix(message: LiveChatMessage): string {
@@ -1386,10 +1774,10 @@ export struct WatchPage {
     AppStorage.setOrCreate('liveOverlay', this.liveOverlayOn);
   }
 
-  /** 定期从隐藏 watch 页读取实时在线人数（45s 一次，DOM 文本由 YouTube 页面自行刷新）。 */
+  /** 定期从隐藏 watch 页读取实时在线人数（15s 一次，零网络：DOM 文本由 YouTube 页面自行刷新）。 */
   private async refreshLiveViewers(): Promise<void> {
     const now = Date.now();
-    if (this.liveViewersReadAt > 0 && now - this.liveViewersReadAt < 45000) {
+    if (this.liveViewersReadAt > 0 && now - this.liveViewersReadAt < 15000) {
       return;
     }
     this.liveViewersReadAt = now;
@@ -1401,6 +1789,64 @@ export struct WatchPage {
       }
     } catch (_) {
       // The watch page may be reloading.
+    }
+  }
+
+  /** views 文案是否为“N人正在观看”并发徽标（热门普通视频，YouTube 以此替换总观看数）。 */
+  private viewsWatchTextActive(): boolean {
+    return /正在观看|正在觀看|watching/i.test(this.views);
+  }
+
+  private stopWatchingViewsTimer(): void {
+    if (this.watchingViewsTimer >= 0) {
+      clearTimeout(this.watchingViewsTimer);
+      this.watchingViewsTimer = -1;
+    }
+    this.watchingViewsVideoId = '';
+  }
+
+  /** “正在观看”徽标在显时启动 30s 轮询（幂等）；直播/待机/换视频/回落为普通观看数时停。 */
+  private syncWatchingViewsTimer(): void {
+    const id = this.params?.id ?? '';
+    const active = !this.liveChat && !this.standby && id.length > 0 && this.viewsWatchTextActive();
+    if (!active) {
+      this.stopWatchingViewsTimer();
+      return;
+    }
+    if (this.watchingViewsVideoId !== id) {
+      this.stopWatchingViewsTimer();
+      this.watchingViewsVideoId = id;
+      this.watchingViewsTimer = setTimeout(() => this.refreshWatchingViews(id), 30000);
+    }
+  }
+
+  /** 重读隐藏 watch 页的观看数文案（页面自刷新 DOM，零网络）：并发数字随读跳动，回落自动换回普通观看数。 */
+  private async refreshWatchingViews(videoId: string): Promise<void> {
+    this.watchingViewsTimer = -1;
+    if (!this.detailsReady || this.standby || this.liveChat || this.params?.id !== videoId) {
+      return;
+    }
+    try {
+      const raw = await this.detailsController.runJavaScript(readWatchViewsText());
+      let text = raw;
+      if (text.startsWith('"') && text.endsWith('"')) {
+        try {
+          text = JSON.parse(text) as string;
+        } catch (_) {
+          // 保留原始字符串。
+        }
+      }
+      text = text.trim();
+      if (text.length > 0 && this.params?.id === videoId) {
+        this.views = text;
+      }
+    } catch (_) {
+      // watch 页可能在导航/重载中，保持现有文案下轮再试。
+    }
+    if (this.params?.id === videoId && !this.standby && !this.liveChat && this.viewsWatchTextActive()) {
+      this.watchingViewsTimer = setTimeout(() => this.refreshWatchingViews(videoId), 30000);
+    } else {
+      this.stopWatchingViewsTimer();
     }
   }
 
@@ -1566,6 +2012,7 @@ export struct WatchPage {
           for (const comment of batch) {
             this.failedCommentIds.add(comment.id);
           }
+          this.commentFeedback = tr('部分评论翻译失败，可点评论旁的“翻译”重试。', this.uiLocale);
         }
         if (runId !== this.translationRunId) {
           return;
@@ -1611,44 +2058,46 @@ export struct WatchPage {
       return;
     }
     const titleSource = this.title.trim();
-    const descSource = this.description.trim();
+    const descSource = this.description.trim().replace(/\r\n/g, '\n');
     const titlePending = titleSource !== '' && titleSource !== this.titleTranslatedSource;
     const descPending = descSource !== '' && descSource !== this.descriptionTranslatedSource;
     if (this.titleTranslationBusy || (!titlePending && !descPending)) {
       return;
     }
     this.titleTranslationBusy = true;
-    const batch: string[] = [];
+    const target = googleLanguageOf(this.uiLocale);
+    // 标题与简介分开翻译：简介走 translateLongText 按行拆分，
+    // 超过引擎单条上限（4800 字符）或个别块被风控（429）时不再整块丢失。
     if (titlePending) {
       this.titleTranslatedSource = titleSource;
-      batch.push(titleSource);
-    }
-    if (descPending) {
-      this.descriptionTranslatedSource = descSource;
-      batch.push(descSource);
-    }
-    const target = googleLanguageOf(this.uiLocale);
-    translateCommentBatch(batch, target).then((translated: string[]) => {
-      this.titleTranslationBusy = false;
-      let index = 0;
-      if (titlePending) {
-        const value = translated.length > index ? translated[index].trim() : '';
-        index++;
+      translateCommentBatch([titleSource], target).then((translated: string[]) => {
+        this.titleTranslationBusy = false;
+        const value = translated.length > 0 ? translated[0].trim() : '';
         if (this.title.trim() === titleSource && value && value !== titleSource) {
           this.titleTranslation = value;
           this.titleShowOriginal = false;
         }
-      }
-      if (descPending) {
-        const value = translated.length > index ? translated[index].trim() : '';
-        if (this.description.trim() === descSource && value && value !== descSource) {
-          this.descriptionTranslation = value;
+      }).catch(() => {
+        this.titleTranslationBusy = false;
+      });
+    }
+    if (descPending) {
+      this.descriptionTranslatedSource = descSource;
+      translateLongText(descSource, target).then((value: string) => {
+        if (!titlePending) {
+          this.titleTranslationBusy = false;
+        }
+        const normalized = value.trim();
+        if (this.description.trim().replace(/\r\n/g, '\n') === descSource && normalized && normalized !== descSource) {
+          this.descriptionTranslation = normalized;
           this.descriptionShowOriginal = false;
         }
-      }
-    }).catch(() => {
-      this.titleTranslationBusy = false;
-    });
+      }).catch(() => {
+        if (!titlePending) {
+          this.titleTranslationBusy = false;
+        }
+      });
+    }
   }
 
   /** 视频标题主文案：默认译文，点"显示原文"后切回原文。 */
@@ -1799,24 +2248,139 @@ export struct WatchPage {
       }
       if (cached && cached.comments.length >= (parent ? this.replies.length : this.comments.length)) {
         this.showCommentPage(cached, parent);
+        const cachedToken = cached.nextToken ?? '';
+        if (cachedToken.length > 0) {
+          if (parent) {
+            this.nativeReplyTokens[parent.id] = cachedToken;
+          } else {
+            this.nativeCommentsNextToken = cachedToken;
+          }
+        }
         hilog.info(0x0, TAG, 'Read %{public}d cached %{public}s', cached.comments.length, parent ? 'replies' : 'comments');
       }
     } catch (_) {
       // Continue with a refresh from YouTube.
     }
-    if (generation === this.commentGeneration) {
-      const target = Math.max(COMMENT_PAGE_SIZE, parent ? this.replies.length : this.comments.length);
-      this.pollComments(id, target, generation, 0, parent);
+    if (generation !== this.commentGeneration) {
+      return;
+    }
+    if (await this.tryNativeCommentPage(parent)) {
+      return;
+    }
+    if (generation !== this.commentGeneration) {
+      return;
+    }
+    const target = Math.max(COMMENT_PAGE_SIZE, parent ? this.replies.length : this.comments.length);
+    this.pollComments(id, target, generation, 0, parent);
+  }
+
+  /**
+   * 去 web M1：原生 Innertube 评论分页优先。有 continuation token 时 POST /next
+   * （首层用 commentsToken/下一页 token，回复用线程回复 token），结果按 id 合并去重、
+   * 写 CommentCache；失败或无 token 返回 false，调用方回退 WebView 轮询。
+   * M2：携带登录会话；每页合并 commentActions（点赞/回复参数）与 header 发评参数。
+   */
+  private async tryNativeCommentPage(parent?: WebComment, reset = false): Promise<boolean> {
+    const id = this.params?.id || '';
+    if (id.length === 0) {
+      return false;
+    }
+    let token = '';
+    if (parent) {
+      token = this.nativeReplyTokens[parent.id] ?? '';
+    } else {
+      token = this.nativeCommentsNextToken || this.nativeCommentsToken;
+    }
+    if (token.length === 0) {
+      return false;
+    }
+    const generation = this.commentGeneration;
+    const hl = AppStorage.get<string>('contentLanguage') || '';
+    const gl = AppStorage.get<string>('contentRegion') || '';
+    try {
+      const result = await fetchNativeCommentPage(token, hl, gl, this.nativeSession);
+      if (generation !== this.commentGeneration) {
+        return true;
+      }
+      if (!result) {
+        hilog.warn(0x0, TAG, 'Native comment page empty; continuation rejected (token=%{public}s…)',
+          token.substring(0, 16));
+        return false;
+      }
+      const nextToken = result.page.nextToken ?? '';
+      if (parent) {
+        if (nextToken.length > 0) {
+          this.nativeReplyTokens[parent.id] = nextToken;
+        }
+      } else {
+        this.nativeCommentsNextToken = nextToken;
+      }
+      if (!parent && result.commentCount.length > 0) {
+        this.commentCount = result.commentCount;
+      }
+      if (!parent && result.createCommentParams.length > 0) {
+        this.nativeCreateParams = result.createCommentParams;
+      }
+      const actionIds = Object.keys(result.commentActions);
+      for (const actionId of actionIds) {
+        this.nativeWriteActions[actionId] = result.commentActions[actionId];
+      }
+      const fresh = parent
+        ? result.page.comments.filter((comment: WebComment): boolean => comment.id !== parent.id)
+        : result.page.comments;
+      // 发评后重取（reset）：整体替换，新评论随第 1 页回到顶部可见区，
+      // 避免被 mergeCommentList 追加到已加载列表末尾而不可见。
+      const merged = reset ? fresh : this.mergeCommentList(parent ? this.replies : this.comments, fresh);
+      const page: WatchCommentsPage = {
+        comments: merged,
+        hasMore: result.page.hasMore,
+        nextToken: nextToken
+      };
+      this.showCommentPage(page, parent);
+      this.commentCache?.write(id, parent?.id || '', page).catch(() => {});
+      this.commentsBusy = false;
+      hilog.info(0x0, TAG, 'Loaded %{public}d native %{public}s, more=%{public}s',
+        merged.length, parent ? 'replies' : 'comments', result.page.hasMore ? 'yes' : 'no');
+      return true;
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, TAG, 'Native comment page failed: %{public}s (parent=%{public}s)',
+        err.message ?? `${err.code}`, parent ? 'yes' : 'no');
+      return generation === this.commentGeneration ? false : true;
     }
   }
 
-  private loadCommentPage(target: number): void {
+  /** 原生评论分页合并：按 id 去重，已有项以新数据更新（保留原位置），新项按序追加。 */
+  private mergeCommentList(current: WebComment[], fresh: WebComment[]): WebComment[] {
+    const byId = new Map<string, WebComment>();
+    for (const comment of current) {
+      byId.set(comment.id, comment);
+    }
+    for (const comment of fresh) {
+      byId.set(comment.id, comment);
+    }
+    const merged: WebComment[] = [];
+    for (const comment of byId.values()) {
+      merged.push(comment);
+    }
+    return merged;
+  }
+
+  /** reset=true：发评后重取第 1 页整体替换列表（新评论回顶部可见区），否则按 id 合并去重。 */
+  private loadCommentPage(target: number, reset = false): void {
     if (!this.commentsOpen || this.commentsBusy || !this.params?.id) {
       return;
     }
     this.commentsBusy = true;
     this.commentsRetry = false;
-    this.pollComments(this.params.id, target, this.commentGeneration, 0, this.replyParent);
+    const generation = this.commentGeneration;
+    const parent = this.replyParent;
+    this.tryNativeCommentPage(parent, reset).then(handled => {
+      if (handled || generation !== this.commentGeneration) {
+        return;
+      }
+      this.pollComments(this.params?.id || '', target, generation, 0, parent);
+    });
   }
 
   private showCommentPage(page: WatchCommentsPage, parent?: WebComment): void {
@@ -1871,16 +2435,123 @@ export struct WatchPage {
       this.commentsBusy = false;
       this.commentsRetry = parent ? this.repliesHasMore || this.replies.length === 0 :
         !this.commentNotice && (this.commentsHasMore || this.comments.length === 0);
+      if (!parent && this.comments.length === 0 && generation === this.commentGeneration) {
+        this.logCommentsDiag(id);
+      }
       return;
     }
     this.commentTimer = setTimeout(() => this.pollComments(id, target, generation, attempt + 1, parent), 500);
   }
 
+  /** 顶层评论区空结果放弃时抓一次页面现场写入日志，定位失败原因（页面未就绪/DOM 变更/未登录）。 */
+  private async logCommentsDiag(id: string): Promise<void> {
+    if (!this.detailsReady) {
+      hilog.warn(0x0, TAG, 'Comments not loaded id=%{public}s · details page not ready', id);
+      return;
+    }
+    try {
+      const raw = await this.detailsController.runJavaScript(readCommentsDiag(id));
+      const text = raw.startsWith('"') ? JSON.parse(raw) as string : raw;
+      hilog.warn(0x0, TAG, 'Comments not loaded id=%{public}s diag=%{public}s', id,
+        text.length > 0 ? text : '(page not on watch url)');
+    } catch (_) {
+      hilog.warn(0x0, TAG, 'Comments not loaded id=%{public}s diag eval failed', id);
+    }
+  }
+
+  /**
+   * M2：原生投票成功后的乐观更新——按 id 同步 comments/replies/replyParent 三处，
+   * 换数组引用触发 ForEach（key 含 liked/disliked/likes）重建，无网络刷新。
+   */
+  private applyNativeVote(commentId: string, liked: boolean, disliked: boolean): void {
+    const applyList = (list: WebComment[]): boolean => {
+      let changed = false;
+      for (const item of list) {
+        if (item.id === commentId && (item.liked !== liked || item.disliked !== disliked)) {
+          item.liked = liked;
+          item.disliked = disliked;
+          changed = true;
+        }
+      }
+      return changed;
+    };
+    if (applyList(this.comments)) {
+      this.comments = this.comments.slice();
+    }
+    if (applyList(this.replies)) {
+      this.replies = this.replies.slice();
+    }
+    const parent = this.replyParent;
+    if (parent && parent.id === commentId && (parent.liked !== liked || parent.disliked !== disliked)) {
+      const updated: WebComment = {
+        id: parent.id,
+        avatar: parent.avatar,
+        repliesLabel: parent.repliesLabel,
+        liked: liked,
+        disliked: disliked,
+        author: parent.author,
+        message: parent.message,
+        date: parent.date,
+        likes: parent.likes
+      };
+      this.replyParent = updated;
+    }
+  }
+
+  /**
+   * 评论点赞/点踩。M2：登录态且该评论有原生写参数时，原生 perform_comment_action
+   * 直发 + 乐观更新（四态互斥切换）；否则回退 WebView DOM 点击（Web 兜底保留）。
+   */
   private async reactToComment(comment: WebComment, action: string): Promise<void> {
     if (!this.params?.id || this.commentActionBusy) {
       return;
     }
     const generation = this.commentGeneration;
+    const session = this.nativeSession;
+    const nativeActions = this.nativeWriteActions[comment.id];
+    if (session && nativeActions) {
+      let actionParam = '';
+      let nextLiked = comment.liked;
+      let nextDisliked = comment.disliked;
+      if (action === 'like') {
+        if (comment.liked) {
+          actionParam = nativeActions.unlike;
+          nextLiked = false;
+        } else {
+          actionParam = nativeActions.like;
+          nextLiked = true;
+          nextDisliked = false;
+        }
+      } else {
+        if (comment.disliked) {
+          actionParam = nativeActions.undislike;
+          nextDisliked = false;
+        } else {
+          actionParam = nativeActions.dislike;
+          nextDisliked = true;
+          nextLiked = false;
+        }
+      }
+      if (actionParam.length > 0) {
+        this.commentActionBusy = true;
+        this.commentFeedback = '';
+        try {
+          const hl = AppStorage.get<string>('contentLanguage') || '';
+          const gl = AppStorage.get<string>('contentRegion') || '';
+          const ok = await nativePerformCommentAction(session, actionParam, hl, gl);
+          if (generation === this.commentGeneration) {
+            if (ok) {
+              this.applyNativeVote(comment.id, nextLiked, nextDisliked);
+            } else {
+              this.commentFeedback = tr('暂时无法操作这条评论', this.uiLocale);
+            }
+          }
+        } finally {
+          this.commentActionBusy = false;
+        }
+        return;
+      }
+    }
     this.commentActionBusy = true;
     this.commentFeedback = '';
     try {
@@ -1926,6 +2597,11 @@ export struct WatchPage {
     this.replyDraftTo = undefined;
   }
 
+  /**
+   * 发表回复。M2：登录态且目标评论有原生回复参数（replyCommand 下发的
+   * createReplyParams）时原生 create_comment_reply 直发；否则回退 WebView
+   * simplebox 代发（Web 兜底保留）。
+   */
   private async submitReply(): Promise<void> {
     const recipient = this.replyDraftTo;
     const message = this.replyDraft.trim();
@@ -1933,6 +2609,31 @@ export struct WatchPage {
       return;
     }
     const generation = this.commentGeneration;
+    const session = this.nativeSession;
+    const nativeActions = this.nativeWriteActions[recipient.id];
+    if (session && nativeActions && nativeActions.replyParams.length > 0) {
+      this.commentActionBusy = true;
+      let nativeDone = false;
+      try {
+        const hl = AppStorage.get<string>('contentLanguage') || '';
+        const gl = AppStorage.get<string>('contentRegion') || '';
+        const ok = await nativeCreateCommentReply(session, nativeActions.replyParams, message, hl, gl);
+        if (generation !== this.commentGeneration) {
+          return;
+        }
+        if (ok) {
+          this.cancelReply();
+          this.commentFeedback = tr('已提交', this.uiLocale);
+          this.loadCommentPage(Math.max(COMMENT_PAGE_SIZE, this.replies.length));
+          nativeDone = true;
+        }
+      } finally {
+        this.commentActionBusy = false;
+      }
+      if (nativeDone) {
+        return;
+      }
+    }
     this.commentActionBusy = true;
     try {
       // runJavaScriptExt 不等待脚本返回的 Promise，统一走 kick + window 变量轮询。
@@ -1964,13 +2665,44 @@ export struct WatchPage {
     this.commentComposeOpen = false;
   }
 
-  /** 评论区顶层"发表评论"：借助隐藏 watch 页的 simplebox 编辑器代发。 */
+  /**
+   * 评论区顶层"发表评论"。M2：登录态且有评论 header 下发的 createCommentParams 时
+   * 原生 create_comment 直发（成功后回评论首页重取）；否则回退隐藏 watch 页的
+   * simplebox 编辑器代发（Web 兜底保留）。
+   */
   private async submitComment(): Promise<void> {
     const message = this.commentDraft.trim();
     if (!message || this.commentActionBusy || !this.params?.id) {
       return;
     }
     const generation = this.commentGeneration;
+    const session = this.nativeSession;
+    if (session && this.nativeCreateParams.length > 0) {
+      this.commentActionBusy = true;
+      let nativeDone = false;
+      try {
+        const hl = AppStorage.get<string>('contentLanguage') || '';
+        const gl = AppStorage.get<string>('contentRegion') || '';
+        const ok = await nativeCreateComment(session, this.nativeCreateParams, message, hl, gl);
+        if (generation !== this.commentGeneration) {
+          return;
+        }
+        if (ok) {
+          this.cancelComment();
+          this.commentFeedback = tr('已提交', this.uiLocale);
+          if (!this.replyParent) {
+            this.nativeCommentsNextToken = '';
+          }
+          this.loadCommentPage(COMMENT_PAGE_SIZE, true);
+          nativeDone = true;
+        }
+      } finally {
+        this.commentActionBusy = false;
+      }
+      if (nativeDone) {
+        return;
+      }
+    }
     this.commentActionBusy = true;
     try {
       const status = await this.awaitDetailsScript(postWatchComment(this.params.id, message),
@@ -1981,7 +2713,7 @@ export struct WatchPage {
       if (status === 'sent') {
         this.cancelComment();
         this.commentFeedback = tr('已提交', this.uiLocale);
-        this.loadCommentPage(COMMENT_PAGE_SIZE);
+        this.loadCommentPage(COMMENT_PAGE_SIZE, true);
       } else if (status === 'sign-in') {
         this.commentFeedback = tr('登录后可评论', this.uiLocale);
       } else {
@@ -2004,6 +2736,12 @@ export struct WatchPage {
     if (this.likeBusy || !this.params?.id) {
       return;
     }
+    if (this.initialVideo.shorts) {
+      // 批4：Shorts 的 /watch 被 302 到 /shorts，无 watch DOM 可按压，
+      // 点赞/点踩走原生 /like/*（参数来自原生 /next）。
+      await this.interactShortsNative(action);
+      return;
+    }
     if (!this.detailsReady) {
       this.feedback = tr('正在连接，请稍后再试。', this.uiLocale);
       return;
@@ -2017,18 +2755,31 @@ export struct WatchPage {
         this.feedback = tr('登录后可以', this.uiLocale) + label + '。';
       } else if (result === '"sent"' || result === 'sent') {
         const previous = this.interactionState(action);
-        for (let attempt = 0; attempt < 4; attempt++) {
+        // 批3：确认轮询 350ms×4 → 至多 10 次（~3.5s+eval 开销），
+        // 详情页未就绪的空读计入诊断日志。
+        let polls = 0;
+        let notReadyReads = 0;
+        let confirmed = false;
+        for (let attempt = 0; attempt < 10; attempt++) {
           await new Promise<void>(resolve => { setTimeout(resolve, 350); });
           const updated = decodeWatchDetails(
             await this.detailsController.runJavaScript(readWatchDetails(this.params.id)));
+          polls++;
           if (updated) {
             this.showDetails(updated);
             if (this.interactionState(action) !== previous) {
-              return;
+              confirmed = true;
+              break;
             }
+          } else {
+            notReadyReads++;
           }
         }
-        this.feedback = tr('暂未确认', this.uiLocale) + label + tr('状态。', this.uiLocale);
+        if (!confirmed) {
+          hilog.warn(0x0, TAG, 'Interaction unconfirmed action=%{public}s polls=%{public}d notReady=%{public}d',
+            action, polls, notReadyReads);
+          this.feedback = tr('暂未确认', this.uiLocale) + label + tr('状态。', this.uiLocale);
+        }
       } else {
         this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
       }
@@ -2037,6 +2788,73 @@ export struct WatchPage {
     } finally {
       this.likeBusy = false;
     }
+  }
+
+  /** 批4：Shorts 点赞/点踩原生路径——/like/* + /next 下发参数；成功后本地翻转计数。 */
+  private async interactShortsNative(action: string): Promise<void> {
+    const params = this.nativeLikeParams;
+    const isDislike = action === 'dislike';
+    const label = isDislike ? tr('点踩', this.uiLocale) : tr('点赞', this.uiLocale);
+    if (!params) {
+      this.feedback = tr('正在连接，请稍后再试。', this.uiLocale);
+      return;
+    }
+    let command: 'like' | 'dislike' | 'removelike' = 'like';
+    let endpoint = '';
+    if (isDislike) {
+      command = this.disliked ? 'removelike' : 'dislike';
+      endpoint = this.disliked ? params.removeDislike : params.dislike;
+    } else {
+      command = this.liked ? 'removelike' : 'like';
+      endpoint = this.liked ? params.removeLike : params.like;
+    }
+    if (endpoint.length === 0) {
+      this.feedback = tr('正在连接，请稍后再试。', this.uiLocale);
+      return;
+    }
+    this.feedback = '';
+    this.likeBusy = true;
+    try {
+      const status = await performNativeVideoLike(command, endpoint,
+        AppStorage.get<string>('contentLanguage') || '',
+        AppStorage.get<string>('contentRegion') || '', this.nativeSession);
+      if (status === 200) {
+        if (isDislike) {
+          this.disliked = !this.disliked;
+        } else {
+          this.liked = !this.liked;
+          this.likes = this.adjustShortsLikeLabel(this.liked);
+        }
+        hilog.info(0x0, TAG, 'Shorts native %{public}s ok id=%{public}s', command, this.params?.id ?? '');
+        return;
+      }
+      if (status === 400 || status === 401 || status === 403) {
+        this.feedback = tr('登录后可以', this.uiLocale) + label + '。';
+      } else {
+        this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+      }
+      hilog.warn(0x0, TAG, 'Shorts native %{public}s fail status=%{public}d', command, status);
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, TAG, 'Shorts native like error: %{public}s', err.message ?? String(error));
+      this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+    } finally {
+      this.likeBusy = false;
+    }
+  }
+
+  /** 批4：Shorts 点赞数标签本地 ±1（数字标签直接改，其余保持原样）。 */
+  private adjustShortsLikeLabel(likedNow: boolean): string {
+    const current = this.likes || this.shortsCounts?.likes || '';
+    const match = current.match(/^[0-9]{1,7}$/);
+    if (!match) {
+      return this.likes;
+    }
+    const value = Number(current) + (likedNow ? 1 : -1);
+    if (value < 0) {
+      return this.likes;
+    }
+    return value.toString();
   }
 
   private interactionState(action: string): boolean {
@@ -2186,7 +3004,7 @@ export struct WatchPage {
   }
 
   private openRelated(video: RelatedVideo): void {
-    this.onOpenRelated({ id: video.id, title: video.title, kids: false });
+    this.onOpenRelated({ id: video.id, title: video.title, kids: false, views: video.stats });
   }
 
   private async openOfficialVideo(): Promise<void> {
@@ -2206,10 +3024,16 @@ export struct WatchPage {
   private async openInitialVideo(): Promise<void> {
     const id = this.params?.id || '';
     const generation = this.generation;
-    let start = this.initialVideo.shorts ? this.shortResume : 0;
+    // shorts 一律从头重播（对齐 YouTube 官方行为）：不再从记录位置续播，
+    // 避免播完的 short 从片尾"续播"立刻再跳走、看一半的停在中间。
+    let start = 0;
     if (id && !this.initialVideo.shorts && AppStorage.get<boolean>('resumeEnabled') !== false) {
       start = await this.progressStore?.read(id).catch(() => 0) ?? 0;
     }
+    // standby 预热 shorts 不再等 shortsStreamHold 握手清除即开页（v2.1.2 提速）：
+    // 页面加载与种子捕获同当前实例下载并行（种子到手即暂停页内播放器，页面
+    // 阶段流量有界），只有 session 大流量下载由 pumpMediaSession 的握手门串行。
+    // 旧版整链串行（等下载完才开页），晋升时预热常未就绪 → 黑屏等出画。
     if (generation === this.generation) {
       this.openLink(id, start);
     }
@@ -2235,6 +3059,13 @@ export struct WatchPage {
     return !!this.params?.localPath || (AppStorage.get<string>('mseSource') === 'rolling' && !this.officialControls);
   }
 
+  /** SABR 族会话（SABR 网络 / shorts 缓存重放）：app 自主取流、可跳过 web 轮询。
+   *  MSE 捕获会话不属于此族——web 播放器仍是数据源与规格来源。 */
+  private sabrLike(): StreamSession | undefined {
+    const session = this.mediaSession;
+    return session instanceof SabrStreamSession || session instanceof ShortsReplaySession ? session : undefined;
+  }
+
   private openLocalVideo(start: number, autoplay: boolean): void {
     this.localCompleted = false;
     this.stopPlayerPolling();
@@ -2244,6 +3075,7 @@ export struct WatchPage {
     this.playerError = '';
     this.playbackTime = start;
     this.duration = this.params?.localDuration ?? 0;
+    this.durationTrusted = this.duration > 0;
     this.playerReady = false;
     this.isPaused = !autoplay;
     this.isPlaying = false;
@@ -2307,6 +3139,8 @@ export struct WatchPage {
       }, 4000);
     }
     this.stopPlayerPolling();
+    // 切视频：旧种子的 UMP 会话不再可用，原生下载上下文一并作废。
+    this.resetSabrDownloadContext();
     this.webRecoveryUntil = 0;
     this.playbackStarted = false;
     this.requestedStart = start;
@@ -2314,6 +3148,11 @@ export struct WatchPage {
     this.restartingAudioForSeek = keepAudio;
     this.foregroundHandoffAt = 0;
     this.nextStarted = false;
+    if (id !== this.livePortraitVideoId) {
+      this.livePortraitVideoId = id;
+      this.livePortraitPrompted = false;
+      this.livePortrait = false;
+    }
     this.backgroundPlayback?.reportTimeline(start);
     if (!this.standby) {
       this.systemPip = false;
@@ -2336,6 +3175,7 @@ export struct WatchPage {
     this.captionSize = -9;
     if (!keepAudio) {
       this.duration = 0;
+      this.durationTrusted = false;
     }
     this.dragging = false;
     this.pendingSeekUntil = 0;
@@ -2345,11 +3185,27 @@ export struct WatchPage {
     this.nativeEarlyStarted = false;
     this.sourceIdled = false;
     this.webTakeoverKept = false;
+    if (this.metricsOpenedOnce) {
+      this.metricsOpenAt = Date.now();
+    }
+    this.metricsOpenedOnce = true;
+    this.metricsWebPlayAt = 0;
+    this.metricsSeedAt = 0;
+    this.metricsRelayAt = 0;
+    this.metricsMpvAt = 0;
+    this.metricsFrameAt = 0;
+    this.metricsLogged = false;
     this.relaySegmentsSeen = -1;
     this.pendingFragments = undefined;
     this.sabrFailed = false;
     this.sabrStarting = false;
+    this.sabrSynthFailed = false;
+    this.sabrRetryCount = 0;
+    this.sabrRetryAt = 0;
+    this.sabrSynthTriedUrls.clear();
     this.sabrHoldUntil = Date.now() + 60000;
+    this.autoQualityUpgraded = false;
+    this.autoQualityStableAt = 0;
     if (id !== this.sabrVideoFormatsId) {
       this.sabrVideoFormats = [];
       this.sabrVideoFormatsId = id;
@@ -2413,6 +3269,8 @@ export struct WatchPage {
     }
     const maxRetries = this.liveChat ? 5 : 3;
     if (this.playerLoadRetries >= maxRetries) {
+      hilog.warn(0x0, TAG, 'Player load retries exhausted (%{public}d/%{public}d): %{public}s',
+        this.playerLoadRetries, maxRetries, finalError);
       this.playerError = finalError;
       return;
     }
@@ -2504,23 +3362,6 @@ export struct WatchPage {
     }
   }
 
-  private downloadScripts(): ScriptItem[] {
-    // Downloads reuse the desktop watch-page source mechanism, independent of
-    // the configured playback source: the /embed/ player client can be blocked
-    // for flagged exit IPs while /watch keeps serving AVC+AAC fragments.
-    const scripts: ScriptItem[] = [];
-    const context = this.getUIContext().getHostContext();
-    if (context) {
-      const bytes = this.readResourceScript(context, 'fragment-probe.js');
-      scripts.push({
-        script: 'globalThis.appRolling = true;\nglobalThis.appWatchSource = true;\n' +
-          'window.appFileDownload = true;\n' + new util.TextDecoder().decodeToString(bytes),
-        scriptRules: ['https://www.youtube.com', 'https://www.youtube-nocookie.com']
-      });
-    }
-    return scripts;
-  }
-
   private backgroundChanged(): void {
     this.foregroundHandoffAt = 0;
     if (this.inBackground) {
@@ -2538,6 +3379,30 @@ export struct WatchPage {
     }
   }
 
+  // 启动链路打点汇总：attach/web/seed/relay/mpv/frame 各段耗时相对 openLink，
+  // -1=未发生（如种子走磁盘重放时 seed=0）。脏/净 IP、贴片、种子归属等差异
+  // 都会体现在分段耗时里，用于秒播调优的前后量化对比。
+  private logStartupMetrics(kind: string): void {
+    if (this.metricsLogged || this.metricsOpenAt === 0) {
+      return;
+    }
+    this.metricsLogged = true;
+    const sinceOpen = (at: number): number => at >= this.metricsOpenAt ? at - this.metricsOpenAt : -1;
+    const totalMs = sinceOpen(this.metricsFrameAt);
+    hilog.info(0x0, 'StartupMetrics',
+      'id=%{public}s kind=%{public}s attach=%{public}d web=%{public}d seed=%{public}d relay=%{public}d mpv=%{public}d frame=%{public}d total=%{public}d',
+      this.params?.id ?? '', kind,
+      sinceOpen(this.metricsAttachAt), sinceOpen(this.metricsWebPlayAt), sinceOpen(this.metricsSeedAt),
+      sinceOpen(this.metricsRelayAt), sinceOpen(this.metricsMpvAt), totalMs, totalMs);
+  }
+
+  // 原生接管启动期（首帧未出）用 250ms 轮询加速种子/放行链路响应；首帧后
+  // 回归 500ms 常规心跳。墙钟敏感的阈值（贴片判定 4s 门、20s 放弃预算）已
+  // 改按时间计算，轮询提速不压缩脏 IP 下的回退预算。
+  private playerPollIntervalMs(): number {
+    return this.metricsFrameAt > 0 ? 500 : 250;
+  }
+
   // 放行 mpv 的动态窗口：与 FragmentPlaylist.startupWindowSeconds 联动，由实际
   // 分片粒度推导，替代固定 12 秒。standby 预取沿用 6 秒；非 native 路径保持 12。
   private startupWindowThreshold(): number {
@@ -2545,7 +3410,11 @@ export struct WatchPage {
       return 6;
     }
     if (this.relay && this.usesNativePlayback()) {
-      return this.relay.startupWindowSeconds(this.previousQuality !== undefined ? 8 : 3);
+      // 放行窗口 preroll：首开 1s / 切画质 6s（首开原 2：SABR 首段常 8-10s，
+      // preroll 2 时阈值 target+2=9 往往比首段大零点几秒，白等一个泵周期才
+      // 放行；降为 1 后首段即满足阈值，VOD 出画省 ~0.8s。不变量
+      // ahead = window - preroll ≥ target 仍成立。慢网起播卡顿时回退 2。
+      return this.relay.startupWindowSeconds(this.previousQuality !== undefined ? 6 : 1);
     }
     return 12;
   }
@@ -2557,7 +3426,8 @@ export struct WatchPage {
       return;
     }
     if (this.usesNativePlayback()) {
-      this.relayTimelineBase = this.relay.beginNear(this.requestedStart, true, this.previousQuality !== undefined ? 8 : 3);
+      this.relayTimelineBase = this.relay.beginNear(this.requestedStart, true, this.previousQuality !== undefined ? 6 : 1);
+      this.clampStartToRelayData();
       this.usingFragments = this.startSurfacePlayback(generation);
       return;
     }
@@ -2592,22 +3462,21 @@ export struct WatchPage {
     const shaderCacheDir = hostContext?.cacheDir ? `${hostContext.cacheDir}/mpv-shader-cache` : undefined;
     let skipLoopFilter = false;
     let preferDirectVo = false;
-    let srAllowed = true;
     let audioDelaySec: number | undefined = undefined;
-    if (this.sabrSession) {
-      const h = this.sabrSession.getVideoHeight();
-      const isHdr = this.sabrSession.isVideoHdr();
-      skipLoopFilter = h >= 1440 || this.sabrSession.getVideoFps() >= 50;
-      const codec = this.sabrSession.getVideoCodec();
+    const sessionSpec = this.sabrLike();
+    if (sessionSpec) {
+      const h = sessionSpec.getVideoHeight();
+      const isHdr = sessionSpec.isVideoHdr();
+      skipLoopFilter = h >= 1440 || sessionSpec.getVideoFps() >= 50;
+      const codec = sessionSpec.getVideoCodec();
       const isSoftDecode = codec.length > 0 &&
         !isCodecHwSupported(codec, this.sabrHwAvc, this.sabrHwVp9, this.sabrHwAv1);
       // 分档路由（Mate 70 Pro+ 实测结论）：
-      // - ≤1080p SDR 软解（NV12 仅 3.1MB/帧）：走 vo=ohos-direct 零 GPU 直出，且原生兼容华为 VPE 细节增强超分；
+      // - ≤1080p SDR 软解（NV12 仅 3.1MB/帧）：走 vo=ohos-direct 零 GPU 直出；
       // - ≥1440p 或 HDR（如 4K60 P010）：走 vo=gpu-next（Vulkan 10-bit HEBC 压缩 + 100% HWC 1600nit 直通，
       //   免去 25MB/帧 CPU 打包开销与线性 4K P010 旋转导致的 RenderService GPU 回退）。
       preferDirectVo = isSoftDecode && !isHdr && h > 0 && h <= 1080;
-      srAllowed = !isHdr && (h === 0 || (h >= 512 && h <= 1080)) && (!isSoftDecode || preferDirectVo);
-      const lead = this.sabrSession.getWebmVideoLeadSec();
+      const lead = sessionSpec.getWebmVideoLeadSec();
       if (lead > 0.05) {
         audioDelaySec = -lead;
       }
@@ -2618,11 +3487,14 @@ export struct WatchPage {
     const native = new MpvControlPlayer(source, this.nativeSurfaceId, this.requestedAutoplay && !this.standby,
       this.relayTimelineBase, this.requestedStart, this.nativeSurfaceWidth, this.nativeSurfaceHeight,
       this.backgroundPlayback, startPaused, this.params?.localPath ? undefined : this.audioRelayUrl,
-      shaderCacheDir, skipLoopFilter, preferDirectVo, srAllowed, audioDelaySec);
+      shaderCacheDir, skipLoopFilter, preferDirectVo, audioDelaySec);
     hilog.info(0x0, 'PlayerRelay', 'Starting libmpv directly at %{public}d ms, source starts at %{public}d ms%{public}s',
       Math.round(this.requestedStart * 1000), Math.round(this.relayTimelineBase * 1000),
       startPaused ? ' (early paused start)' : '');
     this.nativeControl = native;
+    if (this.metricsMpvAt === 0) {
+      this.metricsMpvAt = Date.now();
+    }
     if (this.rate !== 1) {
       native.setRate(this.rate);
     }
@@ -2631,13 +3503,15 @@ export struct WatchPage {
     this.lastNativeProgress = this.relayTimelineBase;
     native.setStartHandler(() => {
       if (generation === this.generation && this.nativeControl === native) {
-        if (this.previousQuality !== undefined && !this.sabrSession &&
+        if (this.previousQuality !== undefined && !this.sabrLike() &&
           Math.abs(native.currentTime() - this.requestedStart) > 10) {
           this.restorePreviousQuality();
           return;
         }
         this.restartingAudioForSeek = false;
         this.nativeVisible = true;
+        this.metricsFrameAt = Date.now();
+        this.logStartupMetrics(this.standby ? 'standby' : 'live');
         if (this.standby) {
           hilog.info(0, 'Shorts', 'Next media buffered');
         } else {
@@ -2669,6 +3543,31 @@ export struct WatchPage {
     return true;
   }
 
+  // 直播 MSE：捕获流从直播沿开始，首个分片晚于页面接管位置（r15 实证晚 7.4s）。
+  // mpv 起播位置若停留在数据起点之前，会在无数据区间以 1x 空转爬行直至第一帧
+  //（release 后 7s 黑屏）。将起播位置钳制到首个可用数据点，第一帧随释放即出。
+  // VOD 下 beginNear 返回的分片边界 ≤ 请求位置，本钳制天然不触发。
+  private clampStartToRelayData(): void {
+    if (this.relayTimelineBase > this.requestedStart) {
+      this.requestedStart = this.relayTimelineBase;
+    }
+    // 直播 down-clamp：页面 MSE 追加滞后时 requestedStart 可能超出中继已有
+    // 数据末端（hilog-r29 RA 路实测超 1.77s），mpv 启动 seek 落在数据之外
+    // 永远无法完成 → 时钟冻结 → demand 判定 no-op → 断供 16s 看门狗回滚。
+    // 有聊天室（MSE-probe）直播把起播位置钳回数据末端内 1s：最多回退数秒起
+    // 播，远好于冻结回滚。VOD 需要精确续播、SABR 直播数据原生持续增长
+    //（seek 超界会自愈），均不做 down-clamp。
+    if (!this.liveChat || !this.relay) {
+      return;
+    }
+    const dataEnd = this.relay.timelineEnd() - 1;
+    if (dataEnd > this.relayTimelineBase && this.requestedStart > dataEnd) {
+      hilog.info(0x0, 'PlayerRelay', 'Clamping live start %{public}d ms back to relay data end %{public}d ms',
+        Math.round(this.requestedStart * 1000), Math.round(dataEnd * 1000));
+      this.requestedStart = dataEnd;
+    }
+  }
+
   // 提前放行：首段分片落盘即拉起暂停态 libmpv，让开流/解封装/首帧解码与启动
   // 窗口的网络填充并行；窗口填满后由 releaseEarlyNative 解除暂停。standby
   //（Shorts 预热）沿用旧路径，避免改变其缓冲契约。
@@ -2678,12 +3577,17 @@ export struct WatchPage {
       return;
     }
     this.relayTimelineBase = this.relay.beginNear(this.requestedStart, true,
-      this.previousQuality !== undefined ? 8 : 3);
-    if (!this.startSurfacePlayback(generation, true)) {
+      this.previousQuality !== undefined ? 6 : 1);
+    this.clampStartToRelayData();
+    // 窗口已满（SABR 首段 ≥ 阈值）时免暂停直接起播：省掉暂停预热→下个节拍
+    // 轮询放行的整段等待；未满仍走暂停提前实例 + releaseEarlyNative 复查放行
+    //（nativeEarlyStarted 仅在暂停实例上置位，直启实例由常规 16s 看门狗兜底）。
+    const startPaused = !this.relay.hasStartupWindow(this.startupWindowThreshold());
+    if (!this.startSurfacePlayback(generation, startPaused)) {
       return;
     }
     this.usingFragments = true;
-    this.nativeEarlyStarted = true;
+    this.nativeEarlyStarted = startPaused;
   }
 
   // 启动窗口填满后放行提前拉起的 libmpv；requestedAutoplay=false 时保持暂停
@@ -2705,8 +3609,51 @@ export struct WatchPage {
     }
   }
 
-  private failNativePlayback(): void {
-    if (this.restorePreviousQuality()) {
+  // 直播时间线大跳变（>8s 内容空洞）原生重建：对齐只能修正中继合成时间线，
+  // 无法改写分片内部 tfdt PTS；跨空洞的 libmpv 实例在空洞边界必触发 audio
+  // timestamp reset 永久冻结（hilog-r30 CTITV 切 480p：seg0/seg1 各自音视
+  // 频连续但相隔 10s，提前实例放行 15ms 后吃到跳变段，冻结到 16s 看门狗回
+  // 滚；同日志館長直播 ≤3.2s 跳变全部被容忍）。丢弃跨空洞实例并铰掉空洞前
+  // 分片（beginNear 会保留 1 个 preroll 前置分片，纯靠它无法剔除空洞前数
+  // 据），pumpTakeoverTail 下个节拍按抬升后的起点重新提前拉起，mpv 拿到纯
+  // 空洞后播放列表，偏移归零即可正常出图。
+  private restartNativeAfterTimelineJump(generation: number, mediaStart: number): void {
+    if (generation !== this.generation || !this.relay) {
+      return;
+    }
+    const native = this.nativeMpv();
+    // 已放行且用户主动暂停的实例不重建（不打断用户暂停），冻结场景由常规
+    // 看门狗/回滚链路兜底。
+    if (native && !this.nativeEarlyStarted && this.isPaused) {
+      return;
+    }
+    if (this.requestedStart < mediaStart) {
+      this.requestedStart = mediaStart;
+    }
+    const trimmed = this.relay.trimBefore(mediaStart);
+    if (!native) {
+      // 尚无原生实例（standby/表面未就绪）：仅抬升起点并铰掉空洞前分片，
+      // 后续提前拉起自然落在空洞后时间线上。
+      hilog.warn(0x0, 'PlayerRelay',
+        'Live timeline jump to %{public}d ms (no native instance); trimmed %{public}d pre-hole fragment(s)',
+        Math.round(mediaStart * 1000), trimmed);
+      return;
+    }
+    this.nativeControl = undefined;
+    this.nativeEarlyStarted = false;
+    this.usingFragments = false;
+    native.release();
+    hilog.warn(0x0, 'PlayerRelay',
+      'Live timeline jump to %{public}d ms; rebuilding native playback, trimmed %{public}d pre-hole fragment(s)',
+      Math.round(mediaStart * 1000), trimmed);
+  }
+
+  private failNativePlayback(transientAd = false): void {
+    // 不可跳贴片（transientAd）是重载抽签的瞬态失败，与所选画质无关：
+    // 走画质回滚会把"这次重载撞上广告"误判成"所选画质不可用"（v2.1.1
+    // 实测直播切 720p60 被 8s 内广告回滚，用户侧表现为直播永远无法切
+    // 分辨率）。保留所选画质继续静默重载。
+    if (!transientAd && this.restorePreviousQuality()) {
       return;
     }
     if (this.playerRetryTimer >= 0) {
@@ -2714,9 +3661,9 @@ export struct WatchPage {
     }
     const id = this.params?.id || '';
     if (id && !this.params?.localPath && this.nativeLoadRetries < 2) {
-      // 静默整链重载（1.2s/2.4s 退避），预算 2 次；全部失败才显示错误。
+      // 静默整链重载（0.6s/1.2s 退避），预算 2 次；全部失败才显示错误。
       this.nativeLoadRetries++;
-      const wait = 1200 * this.nativeLoadRetries;
+      const wait = 600 * this.nativeLoadRetries;
       hilog.warn(0x0, TAG, 'Native load failed; silent reload %{public}d/2 in %{public}d ms',
         this.nativeLoadRetries, wait);
       this.stopPlayerPolling();
@@ -2742,26 +3689,29 @@ export struct WatchPage {
     this.showVideoControls();
   }
 
-  // 不可跳贴片判定：贴片已持续 >7s 且从未出现过「跳过」按钮（fragment-probe
+  // 不可跳贴片判定：贴片已持续 >6s 且从未出现过「跳过」按钮（fragment-probe
   // 经 READ_PLAYER 信封上报 '<贴片已持续ms>,<是否见过跳过按钮>,<贴片总长ms>'）。
   // 可跳贴片会在 ~5s 出现按钮（skipSeen=1）不触发；预算用尽后退回常规 21s 超
-  // 时路径。attempt>=8 门控：openLink 后前几个 poll 周期（500ms/次）导航尚未
-  // 提交，READ_PLAYER 读到的是旧页面的 __appAdInfo 残留（silent reload 后
-  // ~9s 的旧值），会在重载后的第一次 poll 立即再触发不可跳判定、白烧一次
-  // 重载预算。合法检测最早发生在贴片播满 7s 之后（poll 从 0 起步 ≈ attempt
-  // 14+），故 attempt<8 一律放行通过。贴片临近自然结束（剩余 ≤3s）时等它
-  // 播完走正片接管（~4s）比静默重载（1.2s 退避 + 整页重载 ~6-7s）更快；
-  // 总长缺失或不可信（SSAI 拼流/直播 duration 非有限）时维持原 7s 判定。
-  // v1.0.11 实测：9.4s 不可跳贴片在 7s 阈值触发重载，1.8s 后贴片自然结束。
-  private unskippableAdBlocksStartup(sample: PlayerState | undefined, attempt: number): boolean {
-    if (attempt < 8 || !sample?.adInfo || this.nativeLoadRetries >= 2) {
+  // 时路径。elapsed<4s 门控：openLink 后前几秒导航尚未提交，READ_PLAYER 读到
+  // 的是旧页面的 __appAdInfo 残留（silent reload 后 ~9s 的旧值），会在重载后
+  // 的第一次 poll 立即再触发不可跳判定、白烧一次重载预算。合法检测最早发生在
+  // 贴片播满 7s 之后，故 openLink 起 4s 内一律放行通过。贴片临近自然结束（剩
+  // 余 ≤3s）时等它播完走正片接管（~4s）比静默重载（1.2s 退避 + 整页重载
+  // ~6-7s）更快；总长缺失或不可信（SSAI 拼流/直播 duration 非有限）时维持
+  // 原 7s 判定。v1.0.11 实测：9.4s 不可跳贴片在 7s 阈值触发重载，1.8s 后贴片
+  // 自然结束。（阈值按墙钟而非 poll 计数：M3 批1 启动期轮询提速到 250ms 后，
+  // 计数与时间解耦。）
+  private unskippableAdBlocksStartup(sample: PlayerState | undefined, elapsedMs: number): boolean {
+    if (elapsedMs < 4000 || !sample?.adInfo || this.nativeLoadRetries >= 2) {
       return false;
     }
     const parts = sample.adInfo.split(',');
     const showingMs = Number(parts[0]);
     const skipSeen = Number(parts[1]);
     const durationMs = Number(parts[2]);
-    if (!Number.isFinite(showingMs) || showingMs < 7000 || skipSeen !== 0) {
+    // 「跳过」按钮最早 5s 出现（adSkipTimer 轮询 ~1s），6s 仍未见即可判不可跳，
+    // 较 7s 早 1s 触发整链重载；skippable 在 5s 已被 adSkipTimer 点掉不会走到这。
+    if (!Number.isFinite(showingMs) || showingMs < 6000 || skipSeen !== 0) {
       return false;
     }
     if (Number.isFinite(durationMs) && durationMs > showingMs && durationMs - showingMs <= 3000) {
@@ -2821,7 +3771,9 @@ export struct WatchPage {
     if (now - this.nativeProgressAt < (finished ? 4500 : 12000)) {
       return false;
     }
-    if (finished && time + 0.85 >= this.duration) {
+    // 已到片尾：SABR eot 永不到达（UMP 恒 eot=0）导致 relay 未 finish 时，
+    // 冻结满看门狗窗口也按完成推进，而不是重开同一视频。
+    if (time + 0.85 >= this.duration) {
       const generation = this.generation;
       this.finishNativePlayback(native);
       return generation !== this.generation;
@@ -2919,8 +3871,9 @@ export struct WatchPage {
     this.nativeVisible = false;
     this.nativeEarlyStarted = false;
     this.sourceIdled = false;
-    const session = this.sabrSession;
-    this.sabrSession = undefined;
+    this.releaseShortsStreamHold();
+    const session = this.mediaSession;
+    this.mediaSession = undefined;
     session?.close();
     const pip = this.nativePip;
     this.nativePip = undefined;
@@ -2969,7 +3922,7 @@ export struct WatchPage {
     try {
       for (let n = 0; n < 6 && generation === this.generation; n++) {
         const reply = await this.controller.runJavaScript(
-          'JSON.stringify(window.appRollingProbe?.next(' + duration + ') ?? [])');
+          'JSON.stringify(window.appRollingProbe?.next(' + duration + ',' + (this.liveChat ? 'true' : 'false') + ') ?? [])');
         const body = reply.startsWith('"') ? JSON.parse(reply) as string : reply;
         const packet = JSON.parse(body) as Array<number | boolean>;
         const size = Number(packet[0]);
@@ -3000,6 +3953,9 @@ export struct WatchPage {
             this.usingFragments = false;
             this.sourceIdled = false;
             orphan?.release();
+            const staleSession = this.mediaSession;
+            this.mediaSession = undefined;
+            staleSession?.close();
             const staleRelay = this.relay;
             this.relay = undefined;
             staleRelay?.close();
@@ -3007,24 +3963,39 @@ export struct WatchPage {
           }
           hilog.info(0x0, 'PlayerRelay', 'Opening stream for initialization bytes=%{public}d', size);
           const context = this.getUIContext().getHostContext();
-          const relay = new FragmentPlaylist(this.usesNativePlayback() ? context?.cacheDir : undefined);
-          this.relay = relay;
+          const session = new MseCaptureSession(this.usesNativePlayback() ? context?.cacheDir : undefined);
+          this.mediaSession = session;
           try {
-            this.relayUrl = await relay.open();
+            await session.start(bytes, Number(packet[5]) || 0);
           } catch (error) {
-            relay.close();
-            if (this.relay === relay) {
-              this.relay = undefined;
+            session.close();
+            if (this.mediaSession === session) {
+              this.mediaSession = undefined;
             }
             throw new Error(String(error));
           }
           if (generation !== this.generation) {
-            relay.close();
+            session.close();
             return;
           }
-          relay.setInit(bytes, Number(packet[5]) || 0);
+          this.relay = session.relay;
+          this.relayUrl = session.relayUrl;
           hilog.info(0x0, 'PlayerRelay', 'Loopback stream opened');
         } else {
+          // 直播跳变对齐：媒体包携带真实时间线起点（packet[5]），若 init 发布
+          // 时的时间线落后于真实内容（跳变先于 init 或 init 早于跳变发布），
+          // 先把中继合成时间线抬到真实位置再 append，避免 mpv 启动 seek 超出
+          // 可用数据（hilog-r29 两路直播切画质均卡死在启动 seek）。列表非空时
+          // 仅容忍 ≤8s 抬升（mpv 可跨小 PTS 跳变）；>8s 的内容空洞（mpv 必触
+          // 发 audio timestamp reset 永久冻结，hilog-r30 CTITV 切 480p 实测）
+          // 由 restartNativeAfterTimelineJump 重建原生实例。
+          const mediaStart = Number(packet[5]) || 0;
+          if (mediaStart > 0) {
+            const jump = this.relay ? this.relay.alignTimeline(mediaStart) : 0;
+            if (jump > 8 && this.liveChat && generation === this.generation) {
+              this.restartNativeAfterTimelineJump(generation, mediaStart);
+            }
+          }
           await this.relay?.append(bytes, Number(packet[1]), packet[3] === true);
           if (generation !== this.generation) {
             return;
@@ -3064,36 +4035,27 @@ export struct WatchPage {
             Math.round(Number(state[0]) || 0), Math.round(Number(state[1]) || 0), Number(state[2]) || 0,
             Number(state[3]) || 0, Math.round(Number(state[4]) || 0), String(state[5] ?? ''),
             String(state[6] ?? ''));
+          const diagReply = await this.controller.runJavaScript(
+            'JSON.stringify(window.appRollingProbe?.diag?.() ?? null)').catch(() => '');
+          const diagBody = diagReply.startsWith('"') ? JSON.parse(diagReply) as string : diagReply;
+          if (generation === this.generation && diagBody && diagBody !== 'null') {
+            hilog.warn(0x0, 'PlayerRelay', 'Rolling probe diag %{public}s', diagBody);
+          }
         }
       }
       if (generation !== this.generation || !this.relay) {
         return;
       }
-      if (this.usesNativePlayback() && !this.usingFragments && !this.standby &&
-        this.nativeSurfaceId && this.relay.hasStartupWindow(2)) {
-        // 分片就绪即提前拉起暂停态 libmpv，与窗口填充并行。
-        this.earlyStartNativePlayback(generation);
-      }
-      if (this.usesNativePlayback() && this.relay.hasStartupWindow(this.startupWindowThreshold()) &&
-        !this.sourceIdled && this.nativeSurfaceId) {
-        this.sourceIdled = true;
-        await this.controller.runJavaScript('window.appIdleSource?.()');
-        if (this.standby) {
-          hilog.info(0, 'Shorts', 'Next source has startup fragments');
-        }
-      }
-      if (this.nativeEarlyStarted) {
-        this.releaseEarlyNative(generation);
-      }
-      await this.startAudioHandoff(generation);
+      await this.pumpTakeoverTail(generation);
       const native = this.nativeControl;
       const mode = AppStorage.get<string>('mseSource');
       if (generation === this.generation && this.usingFragments &&
         (mode === 'rolling' ? (native?.shouldPlay() || (this.usingFragments && !!this.relay)) : native?.isPlaying()) &&
-        (mode === 'rolling' ? (this.nativeVisible || (this.usingFragments && !!this.relay && !native?.shouldPlay())) :
+        (mode === 'rolling' ? (this.nativeVisible || (this.usingFragments && !!this.relay &&
+          (!native?.shouldPlay() || this.liveChat))) :
           AppStorage.get<boolean>('deferredRelay') !== true || this.inBackground)) {
         await this.controller.runJavaScript('window.appRollingProbe?.requestMore(' + (native?.currentTime() ?? 0) +
-          ',' + duration + ')');
+          ',' + duration + ',' + (this.liveChat ? 'true' : 'false') + ')');
       }
     } catch (error) {
       hilog.warn(0x0, 'PlayerRelay', 'Fragment feed error %{public}s', String(error));
@@ -3157,38 +4119,590 @@ export struct WatchPage {
     // shorts 预热页（standby）也开 SABR：shorts 被 302 后 JS 探针路径不可用，
     // 预热页若再被 gate 掉将完全取不到流（下一个视频零预缓存）；mpv 由
     // startAudioHandoff 以暂停态拉起缓冲，晋升时即时起播。
-    if (this.sabrSession || this.sabrStarting || this.sabrFailed || this.relay || this.usingFragments ||
+    // shorts 专属重试：常规视频 SABR 失败回落 JS 探针仍可播放，而 /shorts 页
+    // 无 videoLinkPlayer 探针兜底，失败即该视频永远无法播放。空 UMP 响应
+    // （种子不匹配被服务端空答）、种子/格式集迟迟不出现、会话被中止等均为
+    // 瞬态故障（实测 at4P03NMeXA 第 3 次会话尝试即成功），按退避有界重试。
+    if (this.sabrFailed) {
+      if (!this.initialVideo.shorts || this.sabrRetryCount >= 3 || Date.now() < this.sabrRetryAt) {
+        return;
+      }
+      this.sabrRetryCount++;
+      this.sabrFailed = false;
+      // 合成已试败只对本轮 attempt 生效；新一轮捕获可能有可合成的新 cont。
+      this.sabrSynthFailed = false;
+      hilog.info(0x0, TAG, 'SABR bounded retry #%{public}d for shorts after failure', this.sabrRetryCount);
+    }
+    // 预热种子命中：种子已在手（Index 隐藏页提前捕获），跳过页内播放器起播门控，
+    // startSabrSession 直接消费；未命中保持原门控（等页内起播再取种子）。
+    const prewarmReady = this.peekPrewarmSeedReady(this.params?.id ?? '');
+    if (this.mediaSession || this.sabrStarting || this.relay || this.usingFragments ||
       this.inBackground || (this.standby && !this.initialVideo.shorts) || this.officialControls || this.params?.localPath ||
+      (this.standby && this.shortWasCurrent) ||
       !this.nativeSurfaceId || AppStorage.get<string>('mseSource') !== 'rolling' ||
-      (!shortsLoose && (!sample || sample.state !== 1 || sample.seconds < 0.3 || !!sample.adInfo))) {
+      (!shortsLoose && !prewarmReady && (!sample || sample.state !== 1 || sample.seconds < 0.3 || !!sample.adInfo))) {
       return;
     }
     this.sabrStarting = true;
     this.startSabrSession(generation).catch(() => {});
   }
 
+  /** shorts 原生会话挂磁盘缓存写入器：mp4/muxed 路径发布分片写透，完整收尾后可本地重放。 */
+  private attachShortsCacheWriter(session: SabrStreamSession, spec: SabrVideoSpec): void {
+    if (!this.initialVideo.shorts || !this.params?.id || spec.container === 'webm') {
+      return;
+    }
+    const cacheDir = this.getUIContext().getHostContext()?.cacheDir;
+    if (!cacheDir) {
+      return;
+    }
+    session.cacheWriter = ShortsMediaCacheWriter.open(cacheDir, this.params.id,
+      spec.height, spec.fps ?? 0, spec.codec, spec.hdr === true);
+  }
+
   private async startSabrSession(generation: number): Promise<void> {
     try {
-      // hook 常开捕获（__appDlUmpCapture 默认置位）：等待页内播放器的 SABR POST 种子。
-      // 倒序找最新带 clientAbrState 的会话 init 捕获（continuation POST 不带 cas），
-      // 并排除已被前会话用过的 URL（SPA 换视频后旧 init 仍留在捕获数组里）。
-      let seedUrl = '';
-      let seed: Uint8Array | undefined = undefined;
-      const deadline = Date.now() + 20000;
-      while (generation === this.generation && Date.now() < deadline && seed === undefined) {
+      // 命中已播 shorts 磁盘缓存：跳过种子捕获与 SABR 网络，直接本地重建中继秒开。
+      const hostCtx = this.getUIContext().getHostContext();
+      if (this.initialVideo.shorts && this.params?.id && this.usesNativePlayback() && hostCtx?.cacheDir) {
+        const replay = await ShortsReplaySession.open(hostCtx.cacheDir, this.params.id);
+        if (generation !== this.generation) {
+          replay?.close();
+          return;
+        }
+        if (replay && await replay.start()) {
+          this.mediaSession = replay;
+          this.relay = replay.relay;
+          this.relayUrl = replay.relayUrl;
+          this.audioRelayUrl = replay.audioRelayUrl;
+          this.metricsRelayAt = Date.now();
+          hilog.info(0x0, TAG, 'SABR cache replay active relay=%{public}s', this.relayUrl);
+          const replayDuration = replay.durationSec();
+          if (replayDuration > 0 && this.duration <= 0) {
+            // replay 播放列表已 ENDLIST，meta 时长即全片时长（可信）。
+            this.duration = replayDuration;
+            this.durationTrusted = true;
+          }
+          // 本地重放已接管：暂停页内播放器，防 /shorts 页 <video> 另起一路流。
+          this.pauseShortsPagePlayer();
+          return;
+        }
+        replay?.close();
+      }
+      // hook 常开捕获（__appDlUmpCapture 默认置位）：等待页内播放器的 SABR POST 种子，
+      // 由 captureSabrSeed 做归属判定（详见其注释）。v6 两处收紧：
+      // ①就绪门：页内格式集仍是上一视频（sabrVideoFormatsId != want）时一切判定暂停，
+      //   防止快速切换视频时误收上一视频的残留空种子（实测 no_video_selected 主因）；
+      // ②未归属种子起播失败不再做同种子 AVC 重试（种子不对换 itag 也没用），
+      //   改为再捕获一次更好的种子重试——此时同会话的带格式 POST 通常已出现，
+      //   可 via=ladder 直接命中；仍败则 MSE 探针兜底。
+      const wantId = this.params?.id ?? '';
+      // 会话归属裁决（键=UMP URL 的 id= 参数），跨捕获尝试复用：
+      // 1=确属当前视频，-1=外来会话（有证据不命中）。
+      const sessionVerdict: Map<string, number> = new Map<string, number>();
+      // 首页预热种子优先：Index 隐藏 WebView 在刷到卡片时已捕获该视频的 SABR init
+      // POST（cas）。命中时连同 UA/时长/格式梯子一并交接，直接采用，省掉本页
+      // 播放器起播→UMP 的 3.4-4s 种子窗；未命中/过期/解码失败回落原捕获路径。
+      const prewarmHit = this.consumePrewarmSeed(wantId);
+      let wvUa = prewarmHit?.ua ?? '';
+      if (wvUa.length === 0) {
         try {
-          const reply = await Promise.race([
-            this.controller.runJavaScript(
-              '(function(){var a=window.__appDlUmpReqs||[];return JSON.stringify(a)})()'),
+          const uaReply = await Promise.race([
+            this.controller.runJavaScript('navigator.userAgent'),
             new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
               setTimeout(() => {
                 reject(new Error('eval timeout'));
               }, 6000);
             })
           ]).catch(() => '');
-          const body = reply.startsWith('"') ? JSON.parse(reply) as string : reply;
-          if (body.startsWith('[')) {
+          wvUa = (uaReply.startsWith('"') ? JSON.parse(uaReply) as string : uaReply).trim();
+        } catch (_) {
+          wvUa = '';
+        }
+      }
+      if (prewarmHit !== undefined) {
+        if (prewarmHit.durMs > 0 && this.duration <= 0) {
+          this.duration = prewarmHit.durMs / 1000;
+          this.durationTrusted = true;
+        }
+        hilog.info(0x0, TAG, 'SABR prewarm hit want=%{public}s ageMs=%{public}d durMs=%{public}d uaLen=%{public}d',
+          wantId, Date.now() - prewarmHit.at, prewarmHit.durMs, wvUa.length);
+      }
+      const context = this.getUIContext().getHostContext();
+      this.ensureHwCapsProbed();
+      let sabrStarted = false;
+      let sabrSessionFailed = false;
+      if (this.standby && this.initialVideo.shorts && !this.params?.localPath) {
+        // v2.1.3 捕获加速（boost）：不再串行等当前实例整片下载完成（旧 30s 捕获门
+        // 是快速连滑转圈的根因——「A 全片 → B 捕获 → B 全片」的串行链在 8-12s
+        // 一次的滑速下永远追不上）。改为发布短窗让渡请求（shortsCaptureBoost=
+        // wantId|expiryMs）：当前实例 pump 分支见 boost 且自身缓冲充足（整片完成
+        // 或 ≥15s 窗口）时 suspendDownload 让出带宽，捕获立即并行推进；缓冲不足
+        // 则不让，捕获仍与当前下载并行慢速推进（不再阻塞等待）。
+        const gateHold = AppStorage.get<string>('shortsStreamHold') ?? '';
+        if (gateHold.length > 0 && gateHold !== wantId) {
+          AppStorage.setOrCreate<string>('shortsCaptureBoost', wantId + '|' + String(Date.now() + 8000));
+          hilog.info(0x0, TAG, 'SABR capture boost requested want=%{public}s hold=%{public}s',
+            wantId, gateHold);
+        }
+      }
+      // 预热种子只在首轮尝试使用；起播失败回落第二轮的本页捕获（captureSabrSeed）。
+      let prewarmPick: SabrSeedPick | undefined = prewarmHit?.pick;
+      for (let attempt = 0; attempt < 2 && generation === this.generation && !sabrStarted; attempt++) {
+        let pick: SabrSeedPick | undefined = prewarmPick;
+        prewarmPick = undefined;
+        if (pick === undefined) {
+          pick = await this.captureSabrSeed(generation, wantId, sessionVerdict,
+            attempt === 0 ? 20000 : 8000, attempt === 0 ? 3000 : 2500);
+        }
+        if (generation !== this.generation) {
+          return;
+        }
+        if (pick === undefined) {
+          hilog.warn(0x0, TAG, attempt === 0
+            ? 'SABR seed not captured (deadline/live skip); falling back to MSE probe'
+            : 'SABR seed recapture failed; falling back to MSE probe');
+          break;
+        }
+        this.metricsSeedAt = Date.now();
+        const seedFmts: SabrSeedFormat[] = sabrSeedFormats(pick.seed);
+        const ladderParts: string[] = [];
+        for (let i = 0; i < seedFmts.length && i < 8; i++) {
+          ladderParts.push(`${seedFmts[i].itag}:` +
+            (seedFmts[i].lastModified.length > 0 ? seedFmts[i].lastModified.slice(-4) : 'x'));
+        }
+        hilog.info(0x0, TAG, 'SABR seed captured want=%{public}s matched=%{public}s via=%{public}s ladder=%{public}s',
+          wantId, `${pick.matched}`, pick.via, ladderParts.join(','));
+        this.sabrSeedUrls.add(pick.url);
+        const pickSkey = umpSessionKey(pick.url);
+        if (wantId.length > 0 && (pickSkey === wantId || pickSkey.startsWith(wantId + '.'))) {
+          // 直播会话（UMP id=<videoId>.N，r14~r16 实测回放式起会话仅回 1+1 分片即停）：
+          // SABR 对直播无效，跳过会话启动（省 ~2.3s 失败窗）直接降级 MSE 探针。
+          hilog.info(0x0, TAG, 'SABR seed is live session skey=%{public}s; skip to MSE probe', pickSkey);
+          break;
+        }
+        const hwOnly = AppStorage.get<boolean>('hwdecEnabled') !== false;
+        const preferHdr = AppStorage.get<boolean>('screenSupportsHdr') ?? HdrSupport.screenSupportsVideoHdr();
+        const eligible = this.eligibleVideoFormats();
+        const spec = selectSabrVideoFormat(eligible, this.activeQualityPreference(),
+          this.sabrHwAvc, this.sabrHwVp9, this.sabrHwAv1, hwOnly, preferHdr);
+        if (this.standby && this.shortWasCurrent) {
+          // 降级实例（曾被当前、已被切走）不再起新会话：首轮整片下载会抢前向预取带宽。
+          // 回滑重新晋升时 standby 变 false，tryStartSabrSession 放行重试。
+          return;
+        }
+        // v2.1.3：种子到手即清本实例的捕获 boost，当前实例尽快恢复整片下载。
+        // session.start 立即进行（不再等握手）——首轮下载量由 pumpMediaSession
+        // 的启动窗口自限约束（攒够 ~9s 窗口即 suspendDownload，hold 空闲后续传）。
+        const boostRaw = AppStorage.get<string>('shortsCaptureBoost') ?? '';
+        if (boostRaw.startsWith(wantId + '|')) {
+          AppStorage.set<string>('shortsCaptureBoost', '');
+          hilog.info(0x0, TAG, 'SABR capture boost cleared (seed captured)');
+        }
+        if (generation !== this.generation) {
+          return;
+        }
+        hilog.info(0x0, TAG,
+          'SABR session starting want=%{public}s itag=%{public}d(%{public}s/%{public}s/%{public}dp) mode=%{public}s formats=%{public}d/%{public}d uaLen=%{public}d startMs=%{public}d',
+          wantId, spec.itag, spec.container, spec.codec, spec.height, hwOnly ? 'hw-only' : 'auto',
+          eligible.length, this.sabrVideoFormats.length, wvUa.length,
+          Math.round(this.requestedStart * 1000));
+        let usedSpec: SabrVideoSpec = spec;
+        let session = new SabrStreamSession(pick.seed, pick.url, wvUa, spec.itag,
+          this.duration > 0 ? Math.round(this.duration * 1000) : 0,
+          this.usesNativePlayback() ? context?.cacheDir : undefined, spec);
+        this.attachShortsCacheWriter(session, spec);
+        let ok = await this.startSabrSessionBounded(session, this.requestedStart, 12000, wantId);
+        if (generation !== this.generation) {
+          session.close();
+          return;
+        }
+        if ((!ok || !session.relay) && pick.matched && !(this.standby && this.shortWasCurrent)) {
+          const fallbackSpec = sabrFallbackAvcFormat(this.sabrVideoFormats, spec.itag);
+          if (fallbackSpec.itag !== spec.itag) {
+            // 已归属种子首选 itag 起播失败（片源无该档/服务器拒绝）：同种子回退 AVC 重试。
+            session.close();
+            hilog.warn(0x0, TAG, 'SABR itag=%{public}d start failed; retrying AVC %{public}d want=%{public}s',
+              spec.itag, fallbackSpec.itag, wantId);
+            session = new SabrStreamSession(pick.seed, pick.url, wvUa, fallbackSpec.itag,
+              this.duration > 0 ? Math.round(this.duration * 1000) : 0,
+              this.usesNativePlayback() ? context?.cacheDir : undefined, fallbackSpec);
+            this.attachShortsCacheWriter(session, fallbackSpec);
+            usedSpec = fallbackSpec;
+            ok = await this.startSabrSessionBounded(session, this.requestedStart, 12000, wantId);
+            if (generation !== this.generation) {
+              session.close();
+              return;
+            }
+          }
+        }
+        if (ok && session.relay) {
+          this.mediaSession = session;
+          this.relay = session.relay;
+          this.relayUrl = session.relayUrl;
+          this.audioRelayUrl = session.audioRelayUrl;
+          this.metricsRelayAt = Date.now();
+          hilog.info(0x0, TAG, 'SABR session active want=%{public}s relay=%{public}s audio=%{public}s',
+            wantId, this.relayUrl, this.audioRelayUrl || 'muxed');
+          this.storeSabrDownloadContext(wantId, pick.seed, pick.url, wvUa, usedSpec, eligible);
+          if (this.initialVideo.shorts) {
+            // 种子已到手：暂停页内播放器（否则 /shorts 页 <video> 与原生会话
+            // 双下载抢带宽）；异步读 shorts 页真实全片时长（不阻塞起播）。
+            // 带宽握手改由 pumpMediaSession 按取流实况发布（v2.1.2）：standby
+            // 在此发布会覆盖当前实例的握手，破坏串行；纯预热实例轮到取流时再发布。
+            this.acquireShortsDuration(generation);
+            this.pauseShortsPagePlayer();
+            if (!this.standby) {
+              this.publishShortsStreamHold();
+            } else if (this.shortWasCurrent) {
+              // 降级发生在 session.start 期间（mpv 未起播即被切走）：会话刚激活时
+              // 立即挂起首轮后台下载，带宽让给前向预取；回滑晋升时 resumeDownload 恢复。
+              session.suspendDownload();
+              this.shortsBulkSuspended = true;
+            }
+          }
+          sabrStarted = true;
+          break;
+        }
+        session.close();
+        sabrSessionFailed = true;
+        if (pick.via === 'synth') {
+          // 合成种子起播失败（服务器拒收/缺凭据）：本会话停用合成。standby 继续
+          // 重捕获等真实 init（Pattern A 的 cas 通常 6.8~10s 到）；current 直接
+          // break 走 MSE 探针回退，不让用户干等重试链。
+          this.sabrSynthFailed = true;
+          if (this.standby) {
+            hilog.warn(0x0, TAG, 'SABR synth seed start failed; recapturing for real seed');
+            continue;
+          }
+          break;
+        }
+        if (pick.matched) {
+          break;
+        }
+        if (!this.standby) {
+          // current 起播失败不进重捕获循环：MSE 探针（页内播放器已在流）立即可
+          // 播，不让用户干等重试链（v2.1.3 第三轮实测 vkxNenmGd-k 双种子均黑洞，
+          // 悬挂 40s+ 才回退）。
+          break;
+        }
+        // 未归属种子（外来会话残留/新会话尚未选格式）起播失败：该 URL 已拉黑，
+        // 循环再捕获一次更好的种子（同会话带格式 POST 或新会话）重试。
+        hilog.warn(0x0, TAG, 'SABR unmatched seed start failed; recapturing want=%{public}s', wantId);
+      }
+      if (!sabrStarted) {
+        if (generation === this.generation) {
+          this.sabrFailed = true;
+          this.sabrRetryAt = Date.now() + 4000 * (this.sabrRetryCount + 1);
+        }
+        if (sabrSessionFailed) {
+          hilog.warn(0x0, TAG, 'SABR session start failed; falling back to MSE probe want=%{public}s', wantId);
+        }
+      }
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, TAG, 'SABR session attempt failed: %{public}s', err.message ?? `${err.code}`);
+      if (generation === this.generation) {
+        this.sabrFailed = true;
+        this.sabrRetryAt = Date.now() + 4000 * (this.sabrRetryCount + 1);
+      }
+    } finally {
+      this.sabrStarting = false;
+    }
+  }
+
+  /** 有界 session.start：UMP 首轮悬挂（服务器不回包/连接黑洞）时按超时关闭会话，
+   * 迫使调用方走失败重试链（同种子 AVC 回退/重新捕获/MSE 探针回退），避免
+   * sabrFailed 永不置位、晋升后 mpv 无流可放、页面无限转圈（v2.1.3 第二轮实测
+   * IVPmcWrHico 悬挂 ≥20s 无完成日志）。close() 会中止在途原生轮/销毁 JS http
+   * 客户端，使悬挂的 start() 得以解除等待后按失败返回。 */
+  private startSabrSessionBounded(session: SabrStreamSession, startSeconds: number,
+    timeoutMs: number, wantId: string): Promise<boolean> {
+    let timerId = -1;
+    let settled = false;
+    const bound = new Promise<boolean>((resolve: (value: boolean) => void) => {
+      timerId = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        hilog.warn(0x0, TAG, 'SABR session start timed out want=%{public}s after %{public}d ms; closing session',
+          wantId, timeoutMs);
+        session.close();
+        resolve(false);
+      }, timeoutMs);
+    });
+    const started = session.start(startSeconds);
+    // 侧支仅负责超时定时器清理与未决拒绝兜底，不改变主链路的值/拒绝传播。
+    started.catch(() => {
+      settled = true;
+      if (timerId >= 0) {
+        clearTimeout(timerId);
+      }
+    });
+    return Promise.race([started, bound]).then((ok: boolean) => {
+      settled = true;
+      if (timerId >= 0) {
+        clearTimeout(timerId);
+      }
+      return ok;
+    });
+  }
+
+  /** 切视频/关闭页面时作废原生下载上下文（旧种子的 UMP 会话已不可复用）。 */
+  private resetSabrDownloadContext(): void {
+    this.sabrDlSeed = undefined;
+    this.sabrDlUrl = '';
+    this.sabrDlUa = '';
+    this.sabrDlSpec = undefined;
+    this.sabrDlVideoId = '';
+  }
+
+  /** 留存原生下载上下文（与起播会话同源种子）；webm 播放时另挑 mp4 容器档供下载用
+   *  （webm 视频分片由 C++ 直推流不进 JS，下载落盘链只支持 mp4 分片）。 */
+  private storeSabrDownloadContext(videoId: string, seed: Uint8Array, umpUrl: string, ua: string,
+    playedSpec: SabrVideoSpec, eligible: StreamVideoFormat[]): void {
+    let spec = playedSpec;
+    if (playedSpec.container === 'webm') {
+      const mp4Pool = eligible.filter((item: StreamVideoFormat): boolean => item.container === 'mp4');
+      if (mp4Pool.length === 0) {
+        hilog.info(0x0, TAG, 'download context unavailable: no mp4 format in ladder');
+        this.resetSabrDownloadContext();
+        return;
+      }
+      const hwOnly = AppStorage.get<boolean>('hwdecEnabled') !== false;
+      const preferHdr = AppStorage.get<boolean>('screenSupportsHdr') ?? HdrSupport.screenSupportsVideoHdr();
+      spec = selectSabrVideoFormat(mp4Pool, this.activeQualityPreference(),
+        this.sabrHwAvc, this.sabrHwVp9, this.sabrHwAv1, hwOnly, preferHdr);
+    }
+    this.sabrDlSeed = seed;
+    this.sabrDlUrl = umpUrl;
+    this.sabrDlUa = ua;
+    this.sabrDlSpec = spec;
+    this.sabrDlVideoId = videoId;
+    hilog.info(0x0, TAG, 'download context stored itag=%{public}d(%{public}s/%{public}s) uaLen=%{public}d',
+      spec.itag, spec.container, spec.codec, ua.length);
+  }
+
+  /** 捕获并归属页内 SABR 种子；窗口内无可接受种子返回 undefined。
+   *  归属判定（v6）：视频 id 不在 UMP 请求里——URL 的 id=o- 是服务端会话号，
+   *  VideoPlaybackAbrRequest proto 也无 videoId 字段。可靠信号两层：
+   *  ①请求体 FormatId (itag,lastModified)（init 的 field 2/16/17/18 ladder 与
+   *    continuation 的 field 6 format_id；lastModified 媒体文件级唯一）与页内
+   *    格式集（sabrVideoFormats，同源 player response）比对，命中即当前视频；
+   *  ②会话级证据聚合：以 URL id= 参数为会话键（rn 每请求不同，不能整 URL 聚合），
+   *    同会话任一请求（含不带 cas 的 continuation）命中 → 该会话 init 立即接受。
+   *  就绪门：格式集仍属上一视频（sabrVideoFormatsId != wantId）时判定暂停——
+   *  旧集下匹配无意义，且会误收上一视频的残留种子（no_video_selected 主因）。
+   *  有格式证据但全部不命中的会话（SSAI 广告/纯音频/预加载相邻 short）永不兜底；
+   *  仅零证据 init 在 strictAfterMs 后兜底接受最旧一条（最新捕获更可能是预加载/广告）。
+   *  页内格式集缺失或全无 lastModified（lmBlind）时退回宽松规则：全部可兜底。 */
+  /**
+   * 首页预热种子消费：Index 侧隐藏 WebView 在刷到卡片时已提前捕获该视频的
+   * SABR init POST（cas）。命中时省掉本页播放器起播→UMP 的 3.4-4s 种子窗，
+   * 点按后直接开 SABR 会话。多槽存储（'sabrPrewarm'=SabrPrewarmSeed[]，伴生
+   * 'sabrPrewarmMeta'="id|at,..."）：按 wantId 检出命中槽，过期槽（>5min）
+   * 修剪后回写剩余槽；归属不符、解码失败一律返回 undefined 回落 captureSabrSeed
+   * 原路径；格式梯子/UA/时长一并交接。
+   */
+  private consumePrewarmSeed(wantId: string): SabrPrewarmHit | undefined {
+    if (wantId.length === 0) {
+      return undefined;
+    }
+    const raw = AppStorage.get<string>('sabrPrewarm') ?? '';
+    if (raw.length === 0) {
+      hilog.info(0x0, TAG, 'SABR prewarm consume miss (no slots) want=%{public}s', wantId);
+      return undefined;
+    }
+    try {
+      const seeds = JSON.parse(raw) as SabrPrewarmSeed[];
+      const now = Date.now();
+      const ttl = 5 * 60 * 1000;
+      let hit: SabrPrewarmSeed | undefined = undefined;
+      let expired = 0;
+      const keep: SabrPrewarmSeed[] = [];
+      const slotDiag: string[] = [];
+      for (const slot of seeds) {
+        if (now - slot.at > ttl) {
+          expired++;
+          continue;
+        }
+        slotDiag.push(slot.id + ':' + String(Math.round((now - slot.at) / 1000)) + 's');
+        if (hit === undefined && slot.id === wantId) {
+          hit = slot;
+          continue;
+        }
+        keep.push(slot);
+      }
+      this.writePrewarmSlots(keep);
+      if (expired > 0) {
+        hilog.info(0x0, TAG, 'SABR prewarm slots pruned expired=%{public}d', expired);
+      }
+      if (hit === undefined) {
+        hilog.info(0x0, TAG, 'SABR prewarm consume miss want=%{public}s slots=%{public}s',
+          wantId, slotDiag.length > 0 ? slotDiag.join(',') : '-');
+        return undefined;
+      }
+      const seed = sabrDecodeSeed(hit.b);
+      if (seed === undefined || hit.url.length === 0 || hit.b.length === 0) {
+        const raw = umpBodyBytes(hit.b);
+        hilog.info(0x0, TAG,
+          'SABR prewarm consume reject want=%{public}s decoded=%{public}s rawOk=%{public}s rawLen=%{public}d urlLen=%{public}d bLen=%{public}d ageMs=%{public}d head=%{public}s tail=%{public}s',
+          wantId, `${seed !== undefined}`, `${raw !== undefined}`, raw !== undefined ? raw.length : -1,
+          hit.url.length, hit.b.length, now - hit.at,
+          hit.b.slice(0, 24), hit.b.slice(Math.max(0, hit.b.length - 24)));
+        return undefined;
+      }
+      if (hit.formats.length > 0 &&
+        (this.sabrVideoFormats.length === 0 || this.sabrVideoFormatsId !== wantId)) {
+        this.sabrVideoFormats = hit.formats;
+        this.sabrVideoFormatsId = wantId;
+        hilog.info(0x0, TAG, 'SABR prewarm formats adopted n=%{public}d', hit.formats.length);
+      }
+      hilog.info(0x0, TAG, 'SABR prewarm seed consumed want=%{public}s ageMs=%{public}d b=%{public}d',
+        wantId, Date.now() - hit.at, hit.b.length);
+      return { pick: { seed, url: hit.url, matched: true, via: 'prewarm' },
+        ua: hit.ua, durMs: hit.durMs, at: hit.at };
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, TAG, 'SABR prewarm consume error want=%{public}s: %{public}s',
+        wantId, err.message ?? String(error));
+      return undefined;
+    }
+  }
+
+  /** 回写预热槽位（空数组即清两个 AppStorage 键）。 */
+  private writePrewarmSlots(slots: SabrPrewarmSeed[]): void {
+    if (slots.length === 0) {
+      AppStorage.set<string>('sabrPrewarm', '');
+      AppStorage.set<string>('sabrPrewarmMeta', '');
+      return;
+    }
+    const metaParts: string[] = [];
+    for (const slot of slots) {
+      metaParts.push(slot.id + '|' + String(slot.at));
+    }
+    AppStorage.setOrCreate<string>('sabrPrewarm', JSON.stringify(slots));
+    AppStorage.setOrCreate<string>('sabrPrewarmMeta', metaParts.join(','));
+  }
+
+  /** 廉价探测：预热槽位里是否有命中当前视频且未过期的种子（只读伴生 meta 小键，
+   *  不解析大载荷）。供 tryStartSabrSession 跳过页内起播门控（种子已在手）。 */
+  private peekPrewarmSeedReady(wantId: string): boolean {
+    if (wantId.length === 0) {
+      return false;
+    }
+    const meta = AppStorage.get<string>('sabrPrewarmMeta') ?? '';
+    if (meta.length === 0) {
+      return false;
+    }
+    const now = Date.now();
+    for (const part of meta.split(',')) {
+      const bar = part.indexOf('|');
+      if (bar <= 0 || part.substring(0, bar) !== wantId) {
+        continue;
+      }
+      const at = Number(part.substring(bar + 1));
+      return Number.isFinite(at) && now - at <= 5 * 60 * 1000;
+    }
+    return false;
+  }
+
+  private async captureSabrSeed(generation: number, wantId: string, verdict: Map<string, number>,
+    deadlineMs: number, strictAfterMs: number): Promise<SabrSeedPick | undefined> {
+    const deadline = Date.now() + deadlineMs;
+    const strictDeadline = Date.now() + strictAfterMs;
+    let fallbackSeed: Uint8Array | undefined = undefined;
+    let fallbackUrl = '';
+    let staleLogged = false;
+    // 逐条解码诊断（r9 结论：慢会话分两类——页面 ~10s 才发首条 cas（fallback 恰在
+    // 10s 收下）；或 12s 内 cas 始终缺席、reqs 全是 continuation（被 continue 跳过，
+    // 连兜底资格都没有）。每颗新 body 记一行解码结果（cas/continuation、会话键、
+    // ladder），外加一次性格式集对照，下轮实测即可实锤两类解剖。 */
+    const capDiagged: Set<string> = new Set<string>();
+    let fmtSetDiagLogged = false;
+    // Pattern-B 合成候选：归属命中（verdict=1）会话的最新 continuation 体。页面
+    // init(cas) 迟迟不发时（r10：4 请求全 cont，12s 兜底 MSE 总启动 17~21s），
+    // strict 窗口后用它合成 init 种子（sabrSynthSeedFromCont），省 6s+ 等待。
+    let synthContBody: Uint8Array | undefined = undefined;
+    let synthContUrl = '';
+    // 直链降级提前兜底：机器人检查（Sign in to confirm you're not a bot）会把页内
+    // 播放器降级为渐进模式，SABR 种子永远捕获不到。r7 实测「纯 GET」判据未命中
+    // （11/11 慢会话走满 12s 通用兜底），需直接证据：__appDlUmpMM（页内
+    // googlevideo 请求方法记录串）与 __appDlUmpReqs 长度在在播/兜底时刻落日志。
+    // 四级判定（均要求无贴片且页内在播 state 1/3）：①MM 非空且无 POST（纯 GET
+    // 渐进喂 MSE）——2s 兜底；②MM 有 POST 但 __appDlUmpReqs 恒空（请求体始终
+    // 捕获不到，种子永不可解）——6s 兜底；③video 元素 src 为直链（非 blob:）
+    // ——6s 兜底；④8s 通用兜底（r19 由 12s 收紧：实测 ≥8s 才到的种子走 SABR
+    // 出帧（seed+会话启动+帧）反而慢于 8s 即降级 MSE 探针的出帧（页面在播，
+    // 探针 ~2.5s 出帧）；且 r19 OBs72BeS2SI（格式集恒空+不透明 cont 不可归属）
+    // 走满 12s 出帧 18.7s。早期成功种子最迟 ~12.4s 的旧样本（70wqvUBZI_Y）
+    // 按新策略改走 MSE 探针出帧更早，非回归）。
+    const bailStartAt = Date.now();
+    const noUmpBailAt = bailStartAt + 2000;
+    const noBodyBailAt = bailStartAt + 6000;
+    const directBailAt = bailStartAt + 6000;
+    const playingBailAt = bailStartAt + 8000;
+    // ⑤页停滞提前放弃（第四轮实测 dR43NrHvnrw/VHKZfEcbl2o/tQSvvx7CE-M：页 UMP
+    // 持续发 cont 且 fmts=-、页视频元素无数据，四条旧兜底全要求「在播」永不命中，
+    // /shorts 页又无 videoLinkPlayer，黑洞捕获走满 20s 才 sabrFailed→重载，转圈
+    // ~30s）。10s 时页视频元素仍无数据/暂停 = 页停滞，立即放弃捕获走
+    // sabrFailed→看门狗 12s 紧预算立即静默重载（第四轮实证重载后第二次尝试全部
+    // 恢复），黑洞路径 ~30s 缩到 ~13s。仅 shorts；MSE 探针对停滞页无流可采，
+    // 重载才是真恢复路径。
+    const stallBailAt = bailStartAt + 10000;
+    let playingCheckedAt = 0;
+    let seedDiagLogged = false;
+    while (generation === this.generation && Date.now() < deadline) {
+      // 直播提前让路（r18 实证 8h2IffPz5HA/wK-ma7CnfqQ：页面会话为不透明 skey，
+      // skey-skip 无法命中，synth 兜底白跑 6s+ 且 SABR 对直播本就无效）：
+      // 当前视频 details 已确认直播（liveChatForId 守卫防陈旧标记）时，
+      // 立即放弃种子捕获降级 MSE 探针，省下整个 strict/兜底等待窗。
+      if (this.liveChat && this.liveChatForId === wantId) {
+        hilog.info(0x0, TAG, 'SABR live chat confirmed for %{public}s; skip seed capture to MSE probe', wantId);
+        return undefined;
+      }
+      try {
+        const reply = await Promise.race([
+          this.controller.runJavaScript(
+            '(function(){var a=window.__appDlUmpReqs||[];return JSON.stringify(a)})()'),
+          new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
+            setTimeout(() => {
+              reject(new Error('eval timeout'));
+            }, 6000);
+          })
+        ]).catch(() => '');
+        const body = reply.startsWith('"') ? JSON.parse(reply) as string : reply;
+        if (body.startsWith('[')) {
+          const stale = this.sabrVideoFormats.length > 0 && this.sabrVideoFormatsId !== wantId;
+          if (stale) {
+            if (!staleLogged) {
+              staleLogged = true;
+              hilog.info(0x0, TAG, 'SABR format set stale id=%{public}s want=%{public}s; waiting refresh',
+                this.sabrVideoFormatsId, wantId);
+            }
+          } else {
             const caps = JSON.parse(body) as UmpPageReqDiag[];
+            if (!fmtSetDiagLogged) {
+              fmtSetDiagLogged = true;
+              const setParts: string[] = [];
+              for (let si = 0; si < this.sabrVideoFormats.length && si < 12; si++) {
+                const vf = this.sabrVideoFormats[si];
+                setParts.push(`${vf.itag}:` +
+                  (vf.lastModified.length > 0 ? vf.lastModified.slice(-4) : 'x'));
+              }
+              hilog.info(0x0, TAG, 'SABR cap diag: fmt set id=%{public}s n=%{public}d ladder=%{public}s',
+                this.sabrVideoFormatsId, this.sabrVideoFormats.length, setParts.join(','));
+            }
+            let lmBlind = true;
+            for (const vf of this.sabrVideoFormats) {
+              if (vf.lastModified.length > 0) {
+                lmBlind = false;
+                break;
+              }
+            }
+            fallbackSeed = undefined;
+            fallbackUrl = '';
             for (let i = caps.length - 1; i >= 0; i--) {
               const capUrl = caps[i].u ?? '';
               const capB64 = caps[i].b ?? '';
@@ -3196,140 +4710,386 @@ export struct WatchPage {
                 continue;
               }
               const decoded = sabrDecodeSeed(capB64);
-              if (decoded !== undefined) {
-                seed = decoded;
-                seedUrl = capUrl;
-                break;
+              const rawCap = decoded ?? umpBodyBytes(capB64);
+              if (rawCap === undefined) {
+                continue;
+              }
+              const sKey = umpSessionKey(capUrl);
+              const fmts = sabrSeedFormats(rawCap);
+              if (!capDiagged.has(capUrl)) {
+                capDiagged.add(capUrl);
+                const fmtParts: string[] = [];
+                for (let fi = 0; fi < fmts.length && fi < 6; fi++) {
+                  fmtParts.push(`${fmts[fi].itag}:` +
+                    (fmts[fi].lastModified.length > 0 ? fmts[fi].lastModified.slice(-4) : 'x'));
+                }
+                hilog.info(0x0, TAG,
+                  'SABR cap diag: skey=%{public}s kind=%{public}s fmts=%{public}s b=%{public}d t=%{public}dms',
+                  sKey, decoded !== undefined ? 'cas' : 'cont',
+                  fmtParts.length > 0 ? fmtParts.join(',') : '-',
+                  capB64.length, Date.now() - bailStartAt);
+              }
+              let matched = false;
+              for (const f of fmts) {
+                if (f.lastModified.length === 0) {
+                  continue;
+                }
+                const hit = this.sabrVideoFormats.find((vf: StreamVideoFormat) =>
+                  vf.itag === f.itag && vf.lastModified === f.lastModified);
+                if (hit) {
+                  matched = true;
+                  break;
+                }
+              }
+              // skey 内嵌当前视频 id（如 "<videoId>.0"，r13 实证 08SII 类会话）：
+              // UMP URL 的 id 参数由页面播放器按当前视频生成，本身就是归属证明，
+              // 无需 field 6 证据即可采用该会话的 cas/cont。
+              if (!matched && sKey.length > 0 && wantId.length > 0 &&
+                (sKey === wantId || sKey.startsWith(wantId + '.'))) {
+                matched = true;
+              }
+              if (sKey.length > 0) {
+                if (matched) {
+                  verdict.set(sKey, 1);
+                } else if (fmts.length > 0 && verdict.get(sKey) !== 1) {
+                  verdict.set(sKey, -1);
+                }
+              }
+              if (decoded === undefined) {
+                // continuation：不带 cas 不能作种子，仅向会话证据聚合贡献 field 6。
+                if (matched && rawCap.length > 0 && !this.sabrSynthTriedUrls.has(capUrl)) {
+                  // 仅自带归属证据（field 6 命中当前视频格式集）的 continuation 可作
+                  // 合成候选：hook 对同一 POST 会推多条捕获（同步残体/异步完整体），
+                  // 空残体（r12 实证 len=0）无证据，不得借同会话 verdict 覆盖好候选。
+                  synthContBody = rawCap;
+                  synthContUrl = capUrl;
+                }
+                continue;
+              }
+              if (matched) {
+                return { seed: decoded, url: capUrl, matched: true, via: 'ladder' };
+              }
+              if (sKey.length > 0 && verdict.get(sKey) === 1) {
+                // init 自身未命中，但同会话其它请求证据已命中：当前视频会话，立即接受。
+                return { seed: decoded, url: capUrl, matched: true, via: 'session' };
+              }
+              // 未归属 init 的兜底候选：有格式证据但不命中 = 外来会话，永不兜底；
+              // 零证据（空 ladder 且无 field 6）或 lmBlind 才可兜底。
+              // 倒序遍历，最后一次赋值即最旧的一条。
+              if (fmts.length === 0 || lmBlind) {
+                fallbackSeed = decoded;
+                fallbackUrl = capUrl;
               }
             }
+            // Pattern-B 合成：归属命中的 cont 已在手、strict 窗口已过而 init(cas)
+            // 仍未现身——以 cont 合成 init 种子提前起会话，不再空等 12s 兜底。
+            // 该 cont 缺 uconf/ctx 则记入已试集合，后续新 cont 到来再试；本条
+            // 不清 synthCont 以外的状态，行为始终可退回原兜底。
+            if (synthContBody !== undefined && synthContUrl.length > 0 && !this.sabrSynthFailed &&
+              Date.now() >= strictDeadline) {
+              const synthSeed = sabrSynthSeedFromCont(synthContBody);
+              const triedUrl = synthContUrl;
+              synthContBody = undefined;
+              synthContUrl = '';
+              if (synthSeed !== undefined) {
+                hilog.info(0x0, TAG,
+                  'SABR synth: cas absent, synthesizing init from matched cont skey=%{public}s at %{public}dms',
+                  umpSessionKey(triedUrl), Date.now() - bailStartAt);
+                return { seed: synthSeed, url: triedUrl, matched: true, via: 'synth' };
+              }
+              this.sabrSynthTriedUrls.add(triedUrl);
+              hilog.info(0x0, TAG,
+                'SABR synth unavailable: cont lacks uconf/ctx at %{public}dms; awaiting next cont',
+                Date.now() - bailStartAt);
+            }
+            if (fallbackSeed !== undefined && fallbackUrl.length > 0 && Date.now() >= strictDeadline) {
+              return { seed: fallbackSeed, url: fallbackUrl, matched: false, via: lmBlind ? 'blind' : 'fallback' };
+            }
           }
-        } catch (_) {
-          // 页面导航期 eval 失败：等待后重试。
         }
-        if (seed === undefined) {
-          await new Promise<void>(resolve => {
-            setTimeout(resolve, 1000);
-          });
-        }
+      } catch (_) {
+        // 页面导航期 eval 失败：等待后重试。
       }
-      if (generation !== this.generation) {
-        return;
-      }
-      if (seed === undefined || seedUrl.length === 0) {
-        hilog.warn(0x0, TAG, 'SABR seed not captured in 20s; falling back to MSE probe');
-        this.sabrFailed = true;
-        return;
-      }
-      this.sabrSeedUrls.add(seedUrl);
-      let wvUa = '';
-      try {
-        const reply = await Promise.race([
-          this.controller.runJavaScript('navigator.userAgent'),
+      if ((Date.now() >= noUmpBailAt || Date.now() >= noBodyBailAt ||
+        Date.now() >= directBailAt || Date.now() >= playingBailAt) &&
+        Date.now() - playingCheckedAt >= 1000) {
+        playingCheckedAt = Date.now();
+        const stReply = await Promise.race([
+          this.controller.runJavaScript(
+            '(function(){try{if(window.__appAdInfo)return \'ad\';' +
+            'var mm=String(window.__appDlUmpMM||\'\').split(\'|\').join(\'/\');' +
+            'var n=(window.__appDlUmpReqs||[]).length;' +
+            'var s=window.videoLinkPlayer&&window.videoLinkPlayer.state();' +
+            'var p=!s?\'\':((s.state!==1&&s.state!==3)?\'no\':' +
+            '(((document.querySelector(\'#movie_player video\')||{src:\'\'}).src||\'\').indexOf(\'blob:\')===0?\'mse\':\'direct\'));' +
+            'var v=document.querySelector(\'#movie_player video\')||document.querySelector(\'video\');' +
+            'var vp=!v?\'x\':((!v.paused&&v.readyState>=2)?\'y\':\'n\');' +
+            'return mm+\'|\'+n+\'|\'+p+\'|\'+vp' +
+            '}catch(e){return \'\'}})()'),
           new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
             setTimeout(() => {
               reject(new Error('eval timeout'));
-            }, 6000);
+            }, 2000);
           })
         ]).catch(() => '');
-        wvUa = (reply.startsWith('"') ? JSON.parse(reply) as string : reply).trim();
-      } catch (_) {
-        wvUa = '';
-      }
-      const context = this.getUIContext().getHostContext();
-      this.ensureHwCapsProbed();
-      const hwOnly = AppStorage.get<boolean>('hwdecEnabled') !== false;
-      const preferHdr = AppStorage.get<boolean>('screenSupportsHdr') ?? HdrSupport.screenSupportsVideoHdr();
-      const eligible = this.eligibleVideoFormats();
-      const spec = selectSabrVideoFormat(eligible, this.activeQualityPreference(),
-        this.sabrHwAvc, this.sabrHwVp9, this.sabrHwAv1, hwOnly, preferHdr);
-      hilog.info(0x0, TAG,
-        'SABR session starting itag=%{public}d(%{public}s/%{public}s/%{public}dp) mode=%{public}s formats=%{public}d/%{public}d uaLen=%{public}d startMs=%{public}d',
-        spec.itag, spec.container, spec.codec, spec.height, hwOnly ? 'hw-only' : 'auto',
-        eligible.length, this.sabrVideoFormats.length, wvUa.length,
-        Math.round(this.requestedStart * 1000));
-      let session = new SabrStreamSession(seed, seedUrl, wvUa, spec.itag,
-        this.duration > 0 ? Math.round(this.duration * 1000) : 0,
-        this.usesNativePlayback() ? context?.cacheDir : undefined, spec);
-      let ok = await session.start(this.requestedStart);
-      if (generation !== this.generation) {
-        session.close();
-        return;
-      }
-      if (!ok || !session.relay) {
-        const fallbackSpec = sabrFallbackAvcFormat(this.sabrVideoFormats, spec.itag);
-        if (fallbackSpec.itag !== spec.itag) {
-          // 首选 itag 起播失败（片源无该档/服务器拒绝）：回退 AVC 重试一次。
-          session.close();
-          hilog.warn(0x0, TAG, 'SABR itag=%{public}d start failed; retrying AVC %{public}d', spec.itag, fallbackSpec.itag);
-          session = new SabrStreamSession(seed, seedUrl, wvUa, fallbackSpec.itag,
-            this.duration > 0 ? Math.round(this.duration * 1000) : 0,
-            this.usesNativePlayback() ? context?.cacheDir : undefined, fallbackSpec);
-          ok = await session.start(this.requestedStart);
-          if (generation !== this.generation) {
-            session.close();
-            return;
-          }
+        const stBody = stReply.startsWith('"') ? JSON.parse(stReply) as string : stReply;
+        const stParts = stBody.split('|');
+        const mmMethods = stParts.length > 2 ? stParts[0] : '';
+        const reqLen = stParts.length > 2 ? (Number.parseInt(stParts[1], 10) || 0) : -1;
+        const playState = stParts.length > 2 ? stParts[2] : '';
+        const videoPlay = stParts.length > 3 ? stParts[3] : '';
+        const hasPost = mmMethods.indexOf('POST') >= 0;
+        const playing = playState === 'mse' || playState === 'direct';
+        if (playing && !seedDiagLogged) {
+          seedDiagLogged = true;
+          hilog.info(0x0, TAG, 'SABR wait diag: playing mm=%{public}s reqs=%{public}d src=%{public}s',
+            mmMethods.slice(0, 160), reqLen, playState);
+        }
+        if (playing && !hasPost && mmMethods.length > 0 && Date.now() >= noUmpBailAt) {
+          hilog.warn(0x0, TAG,
+            'SABR UMP POSTs absent: page streams via GET progressive mm=%{public}s at %{public}dms; early MSE relay',
+            mmMethods.slice(0, 120), Date.now() - bailStartAt);
+          return undefined;
+        }
+        if (playing && hasPost && reqLen === 0 && Date.now() >= noBodyBailAt) {
+          hilog.warn(0x0, TAG,
+            'SABR UMP POST bodies uncaptured mm=%{public}s at %{public}dms; early MSE relay',
+            mmMethods.slice(0, 120), Date.now() - bailStartAt);
+          return undefined;
+        }
+        if (playState === 'direct' && Date.now() >= directBailAt) {
+          hilog.warn(0x0, TAG,
+            'SABR seed unlikely: page playing direct source mm=%{public}s reqs=%{public}d at %{public}dms; early MSE fallback',
+            mmMethods.slice(0, 120), reqLen, Date.now() - bailStartAt);
+          return undefined;
+        }
+        if (playing && Date.now() >= playingBailAt) {
+          hilog.warn(0x0, TAG,
+            'SABR seed unlikely after 8s: page playing without usable seed mm=%{public}s reqs=%{public}d; early MSE fallback',
+            mmMethods.slice(0, 120), reqLen);
+          return undefined;
+        }
+        if (this.initialVideo.shorts && Date.now() >= stallBailAt && videoPlay === 'n') {
+          hilog.warn(0x0, TAG,
+            'SABR page stalled: video idle without seed at %{public}dms; early bail want=%{public}s',
+            Date.now() - bailStartAt, wantId);
+          return undefined;
         }
       }
-      if (!ok || !session.relay) {
-        session.close();
-        this.sabrFailed = true;
-        hilog.warn(0x0, TAG, 'SABR session start failed; falling back to MSE probe');
-        return;
-      }
-      this.sabrSession = session;
-      this.relay = session.relay;
-      this.relayUrl = session.relayUrl;
-      this.audioRelayUrl = session.audioRelayUrl;
-      hilog.info(0x0, TAG, 'SABR session active relay=%{public}s audio=%{public}s',
-        this.relayUrl, this.audioRelayUrl || 'muxed');
-    } catch (error) {
-      const err = error as BusinessError;
-      hilog.warn(0x0, TAG, 'SABR session attempt failed: %{public}s', err.message ?? `${err.code}`);
-      if (generation === this.generation) {
-        this.sabrFailed = true;
-      }
-    } finally {
-      this.sabrStarting = false;
+      await new Promise<void>(resolve => {
+        // 250ms 轮询：页内 SABR POST 出现后最多一个周期即被发现（eval 开销可忽略）。
+        setTimeout(resolve, 250);
+      });
     }
+    return undefined;
   }
 
-  // SABR 会话补流 + 与 MSE 路径共享的接管尾部（提前拉起/页面源闲置/放行/后台交接）。
-  private async pumpSabrSession(generation: number): Promise<void> {
+  /** 两条供流路径（SABR 会话 / MSE 捕获）共享的接管尾部：分片就绪提前拉起、
+   *  页面源闲置、放行提前实例、音频交接。此前在 pump 与 feedRolling 各有一份，
+   *  行为漂移是 stall/冻结类 bug 的主要来源。 */
+  private async pumpTakeoverTail(generation: number): Promise<void> {
+    if (generation !== this.generation || !this.relay) {
+      return;
+    }
+    if (this.usesNativePlayback() && !this.usingFragments && !this.standby &&
+      this.nativeSurfaceId && this.relay.hasStartupWindow(2)) {
+      this.earlyStartNativePlayback(generation);
+    }
+    if (this.usesNativePlayback() && this.relay.hasStartupWindow(this.startupWindowThreshold()) &&
+      !this.sourceIdled && this.nativeSurfaceId) {
+      this.sourceIdled = true;
+      await Promise.race([
+        this.controller.runJavaScript('window.appIdleSource?.()'),
+        new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
+          setTimeout(() => {
+            reject(new Error('idle source timeout'));
+          }, 2000);
+        })
+      ]).catch(() => '');
+      if (this.standby) {
+        hilog.info(0, 'Shorts', 'Next source has startup fragments');
+      }
+    }
+    if (this.nativeEarlyStarted) {
+      this.releaseEarlyNative(generation);
+    }
+    await this.startAudioHandoff(generation);
+  }
+
+  // SABR 族会话补流，随后走共享接管尾部。
+  private async pumpMediaSession(generation: number): Promise<void> {
     if (this.pumpingSabr) {
       return;
     }
     this.pumpingSabr = true;
     try {
-      const session = this.sabrSession;
+      const session = this.sabrLike();
       if (session) {
-        const native = this.nativeControl;
-        const current = this.nativeVisible && native ? native.currentTime() : this.playbackTime;
-        await session.pump(current);
-      }
-      if (generation !== this.generation || !this.relay) {
-        return;
-      }
-      if (this.usesNativePlayback() && !this.usingFragments && !this.standby &&
-        this.nativeSurfaceId && this.relay.hasStartupWindow(2)) {
-        this.earlyStartNativePlayback(generation);
-      }
-      if (this.usesNativePlayback() && this.relay.hasStartupWindow(this.startupWindowThreshold()) &&
-        !this.sourceIdled && this.nativeSurfaceId) {
-        this.sourceIdled = true;
-        await this.controller.runJavaScript('window.appIdleSource?.()');
-        if (this.standby) {
-          hilog.info(0, 'Shorts', 'Next source has startup fragments');
+        if (this.duration > 0 && this.durationTrusted) {
+          // 仅可信时长（页面播放器/本地/replay meta/shorts 页读取）可回填：
+          // 近尾判定 lastEndMs >= durationMs-800 一旦被 mpv 对增长中继报出的
+          // 窗口时长污染会提前 finish relay（提前 EOF/切下一条、缓存截断）。
+          // 不可信时长不推送，收尾由 endOfTrack 分支兜底。
+          session.updateDurationMs(Math.round(this.duration * 1000));
+        }
+        let holdGated = false;
+        if (this.initialVideo.shorts && !this.params?.localPath) {
+          const own = this.params?.id ?? '';
+          if (!this.standby) {
+            if (!this.shortsHoldActive) {
+              // 当前实例取流即发布握手：后续 standby 的批量预取排队在本实例之后。
+              this.publishShortsStreamHold();
+            }
+            // v2.1.3 boost 让渡：standby 捕获种子需要带宽（页内 <video> 真实出流
+            // 才产带格式 POST）。本实例缓冲充足（整片完成或 ≥15s 窗口）时短窗
+            // 让渡整片下载；boost 失效（过期/清除/换 id）或缓冲吃紧立即恢复。
+            const boostRaw = AppStorage.get<string>('shortsCaptureBoost') ?? '';
+            const boostSep = boostRaw.indexOf('|');
+            const boostId = boostSep > 0 ? boostRaw.substring(0, boostSep) : '';
+            const boostValid = boostId.length > 0 && boostId !== own &&
+              Date.now() < Number.parseInt(boostRaw.substring(boostSep + 1));
+            const bufferedEnough = this.relay !== undefined &&
+              (this.relay.isFinished() || this.relay.hasStartupWindow(15));
+            if (boostValid && bufferedEnough && !this.shortsBulkSuspended) {
+              session.suspendDownload();
+              this.shortsBulkSuspended = true;
+              hilog.info(0x0, TAG, 'SABR bulk suspended for capture boost id=%{public}s', boostId);
+            } else if (this.shortsBulkSuspended && (!boostValid || !bufferedEnough)) {
+              session.resumeDownload();
+              this.shortsBulkSuspended = false;
+              hilog.info(0x0, TAG, 'SABR bulk resumed (boost gone)');
+            }
+          } else if (!this.shortWasCurrent) {
+            const hold = AppStorage.get<string>('shortsStreamHold') ?? '';
+            if (hold.length > 0 && hold !== own) {
+              // v2.1.3 启动窗口自限：当前实例仍在下载时不再整体排队——首轮下载
+              // 并行攒 ~9s 起播窗口（threshold+3，晋升时 mpv 瞬时起播），攒够即
+              // suspendDownload 自限，剩余大流量等 hold 空闲再续传（pump 续轮）。
+              if (this.relay && this.relay.hasStartupWindow(this.startupWindowThreshold() + 3)) {
+                if (!this.shortsBulkSuspended) {
+                  session.suspendDownload();
+                  this.shortsBulkSuspended = true;
+                  hilog.info(0x0, TAG, 'SABR standby startup window ready; bulk suspended own=%{public}s hold=%{public}s',
+                    own, hold);
+                }
+                holdGated = true;
+              }
+            } else {
+              // hold 空闲：恢复此前自限/让渡挂起的下载，发布握手全速补流。
+              if (this.shortsBulkSuspended) {
+                session.resumeDownload();
+                this.shortsBulkSuspended = false;
+                hilog.info(0x0, TAG, 'SABR standby bulk resumed (hold idle) own=%{public}s', own);
+              }
+              if (!this.shortsHoldActive) {
+                this.publishShortsStreamHold();
+              }
+            }
+          } else {
+            // 被切走（曾为当前）的实例：后台不再补流抢带宽，让给前向预取；
+            // 重新晋升后由非 standby 分支恢复下载。
+            holdGated = true;
+          }
+        }
+        if (!holdGated) {
+          const native = this.nativeControl;
+          const current = this.nativeVisible && native ? native.currentTime() : this.playbackTime;
+          await session.pump(current);
+          if (this.shortsHoldActive && this.relay && this.relay.isFinished()) {
+            // 全部分片已发布（relay 已收尾）：解除带宽握手，放行 standby 预热下一条。
+            this.releaseShortsStreamHold();
+          }
         }
       }
-      if (this.nativeEarlyStarted) {
-        this.releaseEarlyNative(generation);
-      }
-      await this.startAudioHandoff(generation);
+      await this.pumpTakeoverTail(generation);
     } catch (error) {
       hilog.warn(0x0, 'PlayerRelay', 'SABR pump error %{public}s', String(error));
     } finally {
       this.pumpingSabr = false;
+    }
+  }
+
+  /** 从已加载的 /shorts 页读真实全片时长：优先 id 匹配的
+   * ytInitialPlayerResponse.videoDetails.lengthSeconds，回退页面 <video>.duration。
+   * 增长中继的 mpv demuxer 时长只是已发布分片窗口，不能作进度/近尾判定依据。 */
+  private async readShortsPageDurationSec(videoId: string): Promise<number> {
+    const reply = await Promise.race([
+      this.controller.runJavaScript('(function(){try{' +
+        'var p=window.ytInitialPlayerResponse&&window.ytInitialPlayerResponse.videoDetails;' +
+        'if(p&&p.videoId==="' + videoId + '"&&p.lengthSeconds)return String(p.lengthSeconds);' +
+        'var vs=document.querySelectorAll("video");' +
+        'for(var i=0;i<vs.length;i++){var d=vs[i].duration;' +
+        'if(d&&isFinite(d)&&d>0)return String(Math.round(d*10)/10);}' +
+        '}catch(e){}return ""})()'),
+      new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
+        setTimeout(() => {
+          reject(new Error('shorts duration read timeout'));
+        }, 1500);
+      })
+    ]).catch(() => '');
+    const raw = reply.startsWith('"') ? JSON.parse(reply) as string : reply;
+    const sec = Number.parseFloat(raw);
+    return Number.isFinite(sec) && sec > 0 ? sec : 0;
+  }
+
+  /** 会话激活后异步补 shorts 可信时长（不阻塞起播）：成功则刷新进度条全长、
+   * 拖动/历史/近尾收尾判定全部就位；失败留 0（收尾由 endOfTrack 兜底）。 */
+  private acquireShortsDuration(generation: number): void {
+    if (!this.initialVideo.shorts || this.duration > 0) {
+      return;
+    }
+    const videoId = this.params?.id ?? '';
+    if (videoId.length === 0) {
+      return;
+    }
+    this.readShortsPageDurationSec(videoId).then((sec: number) => {
+      if (generation === this.generation && sec > 0 && this.duration <= 0) {
+        this.duration = sec;
+        this.durationTrusted = true;
+        hilog.info(0x0, TAG, 'Shorts page duration=%{public}s', `${sec}`);
+      }
+    }).catch(() => {});
+  }
+
+  /** shorts 原生会话接管后暂停页内播放器：种子已捕获，页内 <video> 继续拉流只会
+   * 与原生下载双下载抢带宽。appIdleSource 仅覆盖 #movie_player，/shorts 页结构
+   * 不同，需直接暂停全部 video 元素（防御式：元素不存在则静默无操作）。 */
+  private pauseShortsPagePlayer(): void {
+    this.controller.runJavaScript('window.appIdleSource&&window.appIdleSource();' +
+      'try{var vs=document.querySelectorAll("video");' +
+      'for(var i=0;i<vs.length;i++){vs[i].pause();vs[i].autoplay=false;}}catch(e){}')
+      .catch(() => {});
+  }
+
+  /** 晋升 SABR 失败的 shorts 实例时唤醒页内播放器：失败实例无原生会话接管，
+   * 页内播放器是重试捕获 UMP 种子的唯一来源；<video> 曾被暂停或预热页
+   * autoplay 未起时，不唤醒则重试捕获永远等不到种子。 */
+  private resumeShortsPagePlayer(): void {
+    this.controller.runJavaScript('try{var vs=document.querySelectorAll("video");' +
+      'for(var i=0;i<vs.length;i++){vs[i].autoplay=true;vs[i].play().catch(function(){});}}catch(e){}')
+      .catch(() => {});
+  }
+
+  /** 发布 shorts 跨实例带宽握手：AppStorage 键 shortsStreamHold=本实例正在网络
+   * 下载的 videoId。standby 预热（openInitialVideo）等待其清除后才开页建会话。 */
+  private publishShortsStreamHold(): void {
+    const id = this.params?.id ?? '';
+    if (id.length === 0) {
+      return;
+    }
+    this.shortsHoldActive = true;
+    AppStorage.setOrCreate<string>('shortsStreamHold', id);
+  }
+
+  /** 解除带宽握手：仅当 AppStorage 中的持有者仍是本实例发布的 id 时清除，
+   * 防止误清其他实例后来发布的握手。 */
+  private releaseShortsStreamHold(): void {
+    if (!this.shortsHoldActive) {
+      return;
+    }
+    this.shortsHoldActive = false;
+    if (AppStorage.get<string>('shortsStreamHold') === (this.params?.id ?? '')) {
+      AppStorage.set<string>('shortsStreamHold', '');
     }
   }
 
@@ -3485,24 +5245,186 @@ export struct WatchPage {
     this.openLink(this.params.id, this.playbackTime, this.nativeControl?.shouldPlay() ?? !this.isPaused);
   }
 
+  /**
+   * 自动档升档：「自动」起播固定 720p（parseQualityChoice），起播后持续稳定
+   * （无暂停/缓冲/卡顿）10s、当前仍渲染 720p 且片源确有 1080p 档时，自动升一档
+   * 到 1080p（upgradeAutoQuality 原位热切换，不重载页面）。每会话一次；片源
+   * 上限不足 720p、直播自适应已降档或手动选档后不再升。
+   */
+  private trackAutoQualityUpgrade(): void {
+    if (this.autoQualityUpgraded || !this.params?.id) {
+      return;
+    }
+    if (this.activeQualityPreference() !== 'auto' || !this.usesNativePlayback() ||
+      !this.nativeVisible || !this.playbackStarted || this.standby || this.minimized ||
+      this.dragging) {
+      this.autoQualityStableAt = 0;
+      return;
+    }
+    if (this.isPaused || this.isWaitingToPlay || this.playerError) {
+      this.autoQualityStableAt = 0;
+      return;
+    }
+    if (this.initialVideo.shorts || (this.duration > 0 && this.playbackTime + 30 >= this.duration)) {
+      // 短视频时长短、上下滑切换频繁，升档收益低且热切换有段边界风险
+      // （r10：31s 短视频换 1080p 后在 26/31 段边界断流）；临近片尾同理不升。
+      this.autoQualityUpgraded = true;
+      return;
+    }
+    if (this.nativeVideoHeight <= 0) {
+      return;
+    }
+    const fmt = this.currentVideoFormat();
+    if (!fmt || fmt.quality !== 'hd720') {
+      // 已不在自动起始档（片源上限更低/直播已降档/手动切过档）：本会话不再升档。
+      this.autoQualityUpgraded = true;
+      return;
+    }
+    const target = this.supportedQualities.find(option => baseQualityOf(option.value) === 'hd1080');
+    if (!target) {
+      this.autoQualityUpgraded = true;
+      return;
+    }
+    const now = Date.now();
+    if (this.autoQualityStableAt === 0) {
+      this.autoQualityStableAt = now;
+      return;
+    }
+    if (now - this.autoQualityStableAt < 10000) {
+      return;
+    }
+    this.autoQualityUpgraded = true;
+    hilog.info(0x0, TAG, 'Auto quality: stable, upgrading to %{public}s', target.value);
+    this.upgradeAutoQuality(target, this.generation);
+  }
+
+  /** 自动档升档执行：在播页面的 UMP POST 持续更新，短窗现采一颗新种子，在目标
+   *  itag 上开新 SABR 会话；成功后原位热切换 relay 与 libmpv——不重载页面、不
+   *  重跑 openLink（重载路径要重付整段种子捕获，实测升档卡 13~21s，等于二次起播）。
+   *  现采失败或新会话起不来则维持 720p 原会话继续播，播放零感知。 */
+  private async upgradeAutoQuality(target: SettingChoice, generation: number): Promise<void> {
+    const wantId = this.params?.id ?? '';
+    if (wantId.length === 0 || !this.relayUrl || !this.nativeSurfaceId || !this.usesNativePlayback()) {
+      return;
+    }
+    const verdict: Map<string, number> = new Map<string, number>();
+    const pick = await this.captureSabrSeed(generation, wantId, verdict, 6000, 4000);
+    if (generation !== this.generation || !this.params || this.params.id !== wantId || pick === undefined) {
+      hilog.info(0x0, TAG, 'Auto quality upgrade: no fresh seed; staying at current quality');
+      return;
+    }
+    if (!pick.matched) {
+      // 盲兜底种子归属不明：720p 会话还在正常播，没必要赌一颗来路不明的种子。
+      hilog.info(0x0, TAG, 'Auto quality upgrade: seed unmatched (via=%{public}s); staying at current quality', pick.via);
+      return;
+    }
+    let wvUa = '';
+    try {
+      const uaReply = await Promise.race([
+        this.controller.runJavaScript('navigator.userAgent'),
+        new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
+          setTimeout(() => {
+            reject(new Error('eval timeout'));
+          }, 3000);
+        })
+      ]).catch(() => '');
+      wvUa = (uaReply.startsWith('"') ? JSON.parse(uaReply) as string : uaReply).trim();
+    } catch (_) {
+      wvUa = '';
+    }
+    if (generation !== this.generation) {
+      return;
+    }
+    const context = this.getUIContext().getHostContext();
+    this.ensureHwCapsProbed();
+    const hwOnly = AppStorage.get<boolean>('hwdecEnabled') !== false;
+    const preferHdr = AppStorage.get<boolean>('screenSupportsHdr') ?? HdrSupport.screenSupportsVideoHdr();
+    const eligible = this.eligibleVideoFormats();
+    const spec = selectSabrVideoFormat(eligible, target.value, this.sabrHwAvc, this.sabrHwVp9,
+      this.sabrHwAv1, hwOnly, preferHdr);
+    const at = this.playbackTime;
+    const session = new SabrStreamSession(pick.seed, pick.url, wvUa, spec.itag,
+      this.duration > 0 ? Math.round(this.duration * 1000) : 0,
+      this.usesNativePlayback() ? context?.cacheDir : undefined, spec);
+    const ok = await this.startSabrSessionBounded(session, at, 12000, wantId);
+    if (generation !== this.generation) {
+      session.close();
+      return;
+    }
+    if (!ok || !session.relay) {
+      session.close();
+      hilog.warn(0x0, TAG, 'Auto quality upgrade: session start failed; staying at current quality');
+      return;
+    }
+    // 热切换（以下同步执行，无 await）：先装新会话/relay，再原位重启 libmpv，
+    // 最后关旧会话。
+    const oldSession = this.mediaSession;
+    this.mediaSession = session;
+    this.relay = session.relay;
+    this.relayUrl = session.relayUrl;
+    this.audioRelayUrl = session.audioRelayUrl;
+    this.sabrSeedUrls.add(pick.url);
+    this.attachShortsCacheWriter(session, spec);
+    this.storeSabrDownloadContext(wantId, pick.seed, pick.url, wvUa, spec, eligible);
+    this.requestedQuality = target.value;
+    this.requestedStart = at;
+    this.requestedAutoplay = this.nativeControl?.shouldPlay() ?? !this.isPaused;
+    const oldNative = this.nativeControl;
+    this.nativeControl = undefined;
+    oldNative?.release();
+    this.nativeVisible = false;
+    this.usingFragments = true;
+    this.relayTimelineBase = session.relay.beginNear(at, true, 6);
+    this.startSurfacePlayback(generation, false);
+    oldSession?.close();
+    this.showPipMessage(tr('网络稳定，已自动提升至', this.uiLocale) + ' ' + target.label);
+    hilog.info(0x0, TAG, 'Auto quality upgrade: swapped relay to itag=%{public}d(%{public}dp) at %{public}d ms',
+      spec.itag, spec.height, Math.round(at * 1000));
+  }
+
   private async pollPlayer(generation: number, attempt: number, start: number, autoplay: boolean): Promise<void> {
     if (generation !== this.generation) {
       return;
     }
+    // 墙钟预算：启动期轮询 250ms（见 playerPollIntervalMs）后 attempt 计数与
+    // 时间解耦，所有墙钟敏感阈值改按 openLink 起的耗时计算，脏 IP 下 20s 放弃、
+    // 贴片判定等预算与原 500ms 轮询完全一致。
+    const elapsedMs = this.metricsOpenAt > 0 ? Date.now() - this.metricsOpenAt : attempt * 500;
     this.trackLiveAdaptive();
+    this.trackAutoQualityUpgrade();
     try {
       await this.restoreAudioRelayVideo(generation);
       if (generation !== this.generation) {
         return;
       }
-      const skipWebPoll = this.usesNativePlayback() && this.nativeVisible && !!this.sabrSession &&
-        this.sourceIdled && this.duration > 0 && this.sabrVideoFormats.length > 0;
+      // shorts 的种子格式集只在 startSabrSession 内局部使用（不入 sabrVideoFormats），
+      // 且 /shorts 页 sample 恒 undefined，休眠条件以 shorts 会话本身为准：
+      // 休眠后 WebView 渲染进程不轮询不渲染，不再与原生下载抢资源。
+      const skipWebPoll = this.usesNativePlayback() && this.nativeVisible && !!this.sabrLike() &&
+        this.sourceIdled && this.duration > 0 &&
+        (this.sabrVideoFormats.length > 0 || this.initialVideo.shorts);
       if (skipWebPoll && !this.subtitleBusy) {
         this.setWebRenderActive(false);
+      } else if (this.initialVideo.shorts && this.sabrLike() && attempt % 8 === 0) {
+        // 页内播放器可能在会话激活后才起（replay 秒开 vs /shorts 页慢加载），
+        // 周期补暂停直至 WebView 休眠接管。
+        this.pauseShortsPagePlayer();
       }
-      const sample = skipWebPoll ? undefined : decodePlayer(await this.controller.runJavaScript(READ_PLAYER));
+      // 页面 JS 线程繁忙时 runJavaScript 可长时间不返回（r19/r20 各出现一次 5s 级
+      // relay→mpv 停顿），2s 竞赛超时后本 tick 以无 sample 继续，pump/早启不饿死。
+      const sample = skipWebPoll ? undefined : decodePlayer(await Promise.race([
+        this.controller.runJavaScript(READ_PLAYER),
+        new Promise<string>((_resolve: (value: string) => void, reject: (reason: Error) => void) => {
+          setTimeout(() => {
+            reject(new Error('player read timeout'));
+          }, 2000);
+        })
+      ]).catch(() => ''));
       if (generation !== this.generation) {
         return;
+      }
+      if (sample?.state === 1 && this.metricsWebPlayAt === 0) {
+        this.metricsWebPlayAt = Date.now();
       }
       if (sample?.videoFormats && sample.videoFormats.length > 0) {
         this.sabrVideoFormats = sample.videoFormats;
@@ -3514,10 +5436,10 @@ export struct WatchPage {
           this.tryStartSabrSession(generation, sample);
         }
         const feedWindow = !this.foregroundHandoffAt || this.inBackground;
-        const sabrHolds = mode === 'rolling' && (!!this.sabrSession || this.sabrStarting ||
+        const sabrHolds = mode === 'rolling' && (!!this.sabrLike() || this.sabrStarting ||
           (!this.sabrFailed && Date.now() < this.sabrHoldUntil));
-        if (feedWindow && this.sabrSession) {
-          this.pumpSabrSession(generation);
+        if (feedWindow && this.sabrLike()) {
+          this.pumpMediaSession(generation);
         } else if (feedWindow && !sabrHolds) {
           this.feedRollingPlayback(generation, sample?.duration || this.duration);
         }
@@ -3547,10 +5469,15 @@ export struct WatchPage {
         }
         if (sample?.duration) {
           this.duration = sample.duration;
-        } else {
+          this.durationTrusted = true;
+        } else if (this.duration <= 0) {
           // Shorts 原生播放：/watch 被 302 到 /shorts/<id>，无 videoLinkPlayer，
           // sample 恒为 undefined，时长改由 mpv demuxer 提供（否则进度条钉死
           // 100%、拖动/点击进度禁用、历史与进度记录全部失效）。
+          // 已知正确时长（正常视频来自 getDuration）不得被中继 demuxer 时长
+          // 覆盖：skipWebPoll 期间 sample 也为 undefined，而 SABR 增长中继的
+          // demuxer 时长只是当前已发布的分片窗口（实测几十秒/几秒），覆盖会
+          // 把全片时长毒化（进度条总长变成"一分钟或几秒"）。仅在时长未知时回填。
           const nativeDuration = this.nativeMpv()?.duration() ?? 0;
           if (nativeDuration > 0) {
             this.duration = nativeDuration;
@@ -3564,8 +5491,8 @@ export struct WatchPage {
           if (this.nativeEarlyStarted) {
             // 放行复查不依赖 feedRollingPlayback 后置块：分片流断供时
             // （v1.0.12 直播实测）feed 停转后后置块不再执行，提前拉起的
-            // libmpv 会永远停在冻结首帧。此处每个 poll 周期（500ms）直
-            // 接复查放行条件，releaseEarlyNative 幂等且自带门控。
+            // libmpv 会永远停在冻结首帧。此处每个 poll 周期（启动期 250ms /
+            // 起播后 500ms）直接复查放行条件，releaseEarlyNative 幂等且自带门控。
             this.releaseEarlyNative(generation);
           }
           this.playerReady = true;
@@ -3605,33 +5532,45 @@ export struct WatchPage {
             this.saveCheckpoint();
           }
           this.syncDisplayFrameRate();
-        } else if (this.unskippableAdBlocksStartup(sample, attempt)) {
+        } else if (this.unskippableAdBlocksStartup(sample, elapsedMs)) {
           // 不可跳贴片卡住启动：提前走静默重载，不等到 21s 零分片超时。
           hilog.warn(0x0, TAG, 'Unskippable pre-roll ad; early silent reload');
+          this.failNativePlayback(true);
+          return;
+        } else if (sample?.state === 1 && sample.seconds > 0.5 &&
+          elapsedMs >= (this.previousQuality !== undefined ? 22500 : 20000)) {
+          // probe 卡死但网页播放器已在正常播放：继续静默重载只会每 ~21s
+          // 打断一次观看（v1.0.13 实测 gI462qDWXeY 连续 3 会话零分片、
+          // 重载 3 次）。放弃本次原生接管、保留网页播放；卡死原因由
+          // feedRollingPlayback 的 Rolling probe idle 日志另行暴露。
+          if (!this.webTakeoverKept) {
+            this.webTakeoverKept = true;
+            this.playbackStarted = true;
+            this.isWaitingToPlay = false;
+            hilog.warn(0x0, 'PlayerRelay', 'Native takeover stalled; keeping web playback at %{public}d',
+              Math.floor(sample.seconds));
+          }
+          this.playbackTime = sample.seconds;
+          if (sample.duration > 0) {
+            this.duration = sample.duration;
+            this.durationTrusted = true;
+          }
+          this.isPlaying = true;
+        } else if ((sample?.state !== 1 || (sample?.seconds ?? 0) <= 0.5) &&
+          elapsedMs >= this.loadAbandonBudgetMs()) {
+          // 批3：无任何播放迹象（原生未接管、网页未在播）时提前放弃进重载/错误链路。
+          // 网页已在播（state=1 且出画>0.5s）时绝不放弃：种子捕获/会话建立可能
+          // 仍在推进，12s 掐断只会推倒重来（v2.1.1 实测 VodoeEIfcbA/ZuSnj8lUlUg
+          // 在 state=1 下被连续放弃，静默重载 3 轮、30~36s 才出画）。此态留给
+          // 20s/22.5s 的 keep-web 分支兜底。
+          const lastError = sample && sample.error !== undefined ? sample.error : -1;
+          hilog.warn(0x0, TAG, 'Load abandoned at %{public}d ms; state=%{public}d error=%{public}d reloads=%{public}d',
+            elapsedMs, sample ? sample.state : -1, lastError, this.nativeLoadRetries);
           this.failNativePlayback();
           return;
-        } else if (attempt >= (this.previousQuality !== undefined ? 45 : 40)) {
-          if (sample?.state === 1 && sample.seconds > 0.5) {
-            // probe 卡死但网页播放器已在正常播放：继续静默重载只会每 ~21s
-            // 打断一次观看（v1.0.13 实测 gI462qDWXeY 连续 3 会话零分片、
-            // 重载 3 次）。放弃本次原生接管、保留网页播放；卡死原因由
-            // feedRollingPlayback 的 Rolling probe idle 日志另行暴露。
-            if (!this.webTakeoverKept) {
-              this.webTakeoverKept = true;
-              this.playbackStarted = true;
-              this.isWaitingToPlay = false;
-              hilog.warn(0x0, 'PlayerRelay', 'Native takeover stalled; keeping web playback at %{public}d',
-                Math.floor(sample.seconds));
-            }
-            this.playbackTime = sample.seconds;
-            this.duration = sample.duration || this.duration;
-            this.isPlaying = true;
-          } else {
-            this.failNativePlayback();
-            return;
-          }
         }
-        this.timer = setTimeout(() => this.pollPlayer(generation, attempt + 1, start, autoplay), 500);
+        this.timer = setTimeout(() => this.pollPlayer(generation, attempt + 1, start, autoplay),
+          this.playerPollIntervalMs());
         return;
       }
       if (sample?.error === 153) {
@@ -3692,6 +5631,8 @@ export struct WatchPage {
           this.allowDetails();
           if (!this.readyReported && !this.standby) {
             this.readyReported = true;
+            this.metricsFrameAt = Date.now();
+            this.logStartupMetrics('web');
             this.onPlaybackReady(this.initialVideo.id);
           }
         }
@@ -3716,7 +5657,10 @@ export struct WatchPage {
         if (this.resuming && (this.isPlaying || Date.now() >= this.resumeUntil)) {
           this.resuming = false;
         }
-        this.duration = sample.duration;
+        if (sample.duration > 0) {
+          this.duration = sample.duration;
+          this.durationTrusted = true;
+        }
         this.rate = sample.rate;
         this.captionSize = sample.captionSize;
         if (this.rates.join(',') !== sample.rates.join(',')) {
@@ -3736,6 +5680,37 @@ export struct WatchPage {
         this.timer = setTimeout(() => this.pollPlayer(generation, attempt + 1, start, autoplay), 500);
       }
     }
+  }
+
+  /**
+   * 批3 加载放弃预算：无任何播放迹象时放弃进重载/错误链路的墙钟阈值。
+   * 种子捕获→MSE 探针兜底需要 20s 种子期限，首轮（未建会话/未失败/未静默重载）
+   * 保留 20s/22.5s 防止掐断脏 IP 回退路径；种子链已终结或已进入静默重载后
+   * 提前到 12s/13.5s，失败更快暴露错误态+重试入口。
+   */
+  private loadAbandonBudgetMs(): number {
+    if (this.initialVideo.shorts && !this.params?.localPath) {
+      // /shorts 页无 videoLinkPlayer、sample 恒 undefined、state=-1 是常态，
+      // 看门狗对 shorts 页天然易误杀。v2.1.3 之前 60s 放宽仅限纯预热 standby，
+      // 快速连滑下仍有两个误杀源（v2.1.3 首轮实测）：
+      // ①晋升后的 current 捕获进行中（无会话、未失败）按 12s 掐断：页龄超
+      //   12s 即静默重载，进行中的捕获被推倒重来（YyQVVLj-dxo 晋升 0.5s 后
+      //   被重载，种子被迫延后 ~8s，期间转圈）；
+      // ②会话已激活（含缓存重放）的实例页面不再是播放源，12s 看门狗却仍
+      //   连环重载（S8HBBblHuFE 靠重放正常播放、页面被连重载 3 次白耗带宽）。
+      // 放宽为：捕获进行中（未失败）或会话在手一律 60s；仅 SABR 已败且无
+      // 会话（音频-only 页等无望路径）保持紧预算走重载重试链，恢复有界
+      // （捕获 20s 截止 → sabrFailed → 立即落入紧预算重载）。
+      if (!this.sabrFailed || this.sabrLike()) {
+        return 60000;
+      }
+      return this.previousQuality !== undefined ? 13500 : 12000;
+    }
+    const seedFallbackPending = !this.sabrLike() && !this.sabrFailed && !this.sabrStarting;
+    if (seedFallbackPending && this.nativeLoadRetries === 0) {
+      return this.previousQuality !== undefined ? 22500 : 20000;
+    }
+    return this.previousQuality !== undefined ? 13500 : 12000;
   }
 
   private fallbackPlayer(start: number, autoplay: boolean): void {
@@ -3846,7 +5821,6 @@ export struct WatchPage {
     }
     this.statsDecoder = parts.join(' / ');
     this.statsHdr = this.buildHdrLabel(native.sourceGamma(), native.targetGamma());
-    this.statsSuperResolution = tr(native.superResolutionEngaged() ? '已开启' : '未开启', this.uiLocale);
     this.bufferedAhead = native.cacheDuration();
     this.statsSpeedSamples.push(this.statsDownloadSpeed);
     if (this.statsSpeedSamples.length > STATS_SPEED_SAMPLES_MAX) {
@@ -3945,7 +5919,6 @@ export struct WatchPage {
       tr('丢帧', this.uiLocale) + ': ' + this.statsDroppedFrames.toString(),
       tr('解码', this.uiLocale) + ': ' + (this.statsDecoder || '—'),
       'HDR: ' + (this.statsHdr || '—'),
-      tr('超分', this.uiLocale) + ': ' + (this.statsSuperResolution || '—'),
     ];
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, report.join('\n'));
@@ -4334,14 +6307,9 @@ export struct WatchPage {
     this.minimizePlayer();
   }
 
-  private tapVideo(): void {
+  private tapVideo(tapX?: number): void {
     if (this.initialVideo.shorts && !this.minimized) {
-      if (this.videoControlsVisible) {
-        this.videoControlsVisible = false;
-        this.menu = '';
-      } else {
-        this.showVideoControls();
-      }
+      this.tapShorts(tapX);
       return;
     }
     if (this.showsPauseCover() || this.resuming) {
@@ -4367,9 +6335,83 @@ export struct WatchPage {
     }, 230);
   }
 
+  /**
+   * 批4：Shorts 点按交互。单击：overlay 显示时立即收起；隐藏时延迟 ~280ms
+   * 显示（给双击判定留窗口）；320ms 内二次点按判为双击——左右半屏 ±5s
+   * 快退/快进，取消挂起的 overlay 显示，不影响现有单击语义。
+   */
+  private tapShorts(tapX?: number): void {
+    const now = Date.now();
+    if (this.videoControlsVisible) {
+      clearTimeout(this.shortsTapShowTimer);
+      this.shortsTapShowTimer = -1;
+      this.shortsTapAt = 0;
+      this.videoControlsVisible = false;
+      this.menu = '';
+      return;
+    }
+    if (now - this.shortsTapAt < 320) {
+      this.shortsTapAt = 0;
+      clearTimeout(this.shortsTapShowTimer);
+      this.shortsTapShowTimer = -1;
+      this.seekShortsByTap(tapX);
+      return;
+    }
+    this.shortsTapAt = now;
+    clearTimeout(this.shortsTapShowTimer);
+    this.shortsTapShowTimer = setTimeout(() => {
+      this.shortsTapShowTimer = -1;
+      this.showVideoControls();
+    }, 280);
+  }
+
+  /** 批4：双击按半屏方向 ±5s；原生在播时以 mpv 时钟为基准，闪现方向提示。 */
+  private seekShortsByTap(tapX?: number): void {
+    if (this.duration <= 0) {
+      return;
+    }
+    const areaWidth = this.playerAreaWidth > 0 ? this.playerAreaWidth : this.availableWidth;
+    const forward = tapX === undefined || areaWidth <= 0 ? true : tapX >= areaWidth / 2;
+    const native = this.nativeMpv();
+    const base = native && native.isActive() ? native.currentTime() : this.playbackTime;
+    const target = Math.max(0, Math.min(this.duration, base + (forward ? 5 : -5)));
+    this.seekPlayback(target);
+    this.shortsSeekHint = forward ? '+5s' : '-5s';
+    clearTimeout(this.shortsSeekHintTimer);
+    this.shortsSeekHintTimer = setTimeout(() => {
+      this.shortsSeekHint = '';
+      this.shortsSeekHintTimer = -1;
+    }, 650);
+  }
+
   private shortsFitsWindow(): boolean {
     return this.initialVideo.shorts === true && !this.minimized && this.availableWidth > 0 &&
       this.availableHeight > 0 && (this.availableWidth >= this.availableHeight) === (this.videoAspect >= 1);
+  }
+
+  /** 全屏/沉浸 shorts 时按窗口避让区（状态栏+挖孔）计算头部菜单栏下移量；非沉浸时归零。 */
+  private updateHeaderInset(): void {
+    const mainWindow = this.avoidWindow;
+    if (!mainWindow) {
+      return;
+    }
+    if (!this.fullscreen && !this.shortsImmersive) {
+      if (this.headerInsetVp !== 0) {
+        this.headerInsetVp = 0;
+      }
+      return;
+    }
+    try {
+      const systemTop = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height;
+      const cutoutTop = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT).topRect.height;
+      const px = Math.max(systemTop, cutoutTop);
+      const vp = px > 0 ? Math.ceil(this.getUIContext().px2vp(px)) : 0;
+      if (vp !== this.headerInsetVp) {
+        this.headerInsetVp = vp;
+      }
+    } catch (_) {
+      // 避让区查询失败：保持现有偏移。
+    }
   }
 
   private syncShortsWindow(): void {
@@ -4389,6 +6431,8 @@ export struct WatchPage {
           if (this.shortsImmersive === immersive) {
             await mainWindow.setWindowSystemBarEnable(immersive ? [] : ['status', 'navigation']);
           }
+          this.avoidWindow = mainWindow;
+          this.updateHeaderInset();
         }
       }).catch(() => {});
     }
@@ -4445,13 +6489,15 @@ export struct WatchPage {
       await mainWindow.setWindowLayoutFullScreen(entered || !!immerseShort);
       if (entered) {
         await mainWindow.setWindowSystemBarEnable([]);
-        await mainWindow.setPreferredOrientation(this.initialVideo.shorts && this.videoAspect < 1 ?
-          window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE);
+        await mainWindow.setPreferredOrientation((this.initialVideo.shorts || this.livePortrait) &&
+          this.videoAspect < 1 ? window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE);
       } else {
         await mainWindow.setPreferredOrientation(this.initialVideo.shorts ?
           window.Orientation.AUTO_ROTATION_RESTRICTED : window.Orientation.UNSPECIFIED);
         await mainWindow.setWindowSystemBarEnable(immerseShort ? [] : ['status', 'navigation']);
       }
+      this.avoidWindow = mainWindow;
+      this.updateHeaderInset();
       hilog.info(0x0, TAG, 'Fullscreen %{public}s', entered ? 'entered' : 'exited');
     } catch (_) {
       hilog.warn(0x0, TAG, 'Fullscreen window transition unavailable');
@@ -4473,6 +6519,10 @@ export struct WatchPage {
       } else {
         this.closeComments();
       }
+      return true;
+    }
+    if (this.fullscreen && this.liveChatOpen) {
+      this.closeLiveChat();
       return true;
     }
     if (this.fullscreen && this.fullScreenExit) {
@@ -4603,6 +6653,16 @@ export struct WatchPage {
         Text(this.displayTitle()).fontSize(14).fontColor(SURFACE).maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .textShadow({ radius: 6, color: BACKGROUND, offsetY: 1 })
+          .onClick(() => {
+            // 与普通视频标题翻译同源：已有译文时点按在译文/原文间切换
+            // （对应"显示原文/显示翻译"）；自动翻译关闭且尚无译文时点按
+            // 手动翻译（对应普通视频的"翻译"按钮）。
+            if (this.titleTranslation) {
+              this.toggleTitleOriginal()
+            } else if (!this.autoTranslate) {
+              this.scheduleTitleTranslation(true)
+            }
+          })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding({ right: 12, bottom: 4 })
         .hitTestBehavior(HitTestMode.Transparent)
       Column({ space: 8 }) {
@@ -4617,7 +6677,7 @@ export struct WatchPage {
           spoken: tr('展开评论', this.uiLocale), onPress: () => this.openComments() })
         ShortAction({ icon: $r('sys.symbol.share'), label: tr('分享', this.uiLocale), spoken: tr('分享', this.uiLocale), onPress: () => this.shareVideo() })
         ShortAction({ icon: $r('sys.symbol.arrow_down_to_line'),
-          label: this.downloadMounted ? this.downloadPercent.toString() + '%' : tr('下载', this.uiLocale), spoken: tr('下载', this.uiLocale),
+          label: this.downloading ? this.downloadPercent.toString() + '%' : tr('下载', this.uiLocale), spoken: tr('下载', this.uiLocale),
           onPress: () => this.requestVideoDownload() })
       }
     }.width('100%').padding({ left: 18, right: 12 })
@@ -4649,6 +6709,9 @@ export struct WatchPage {
             enable: AppStorage.get<boolean>('nativeProbe') === true, shouldOverlay: false
           })
           .onControllerAttached(() => {
+            if (this.metricsAttachAt === 0) {
+              this.metricsAttachAt = Date.now();
+            }
             const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
             if (context && AppStorage.get<boolean>('nativeProbe') === true) {
               this.controller.onCreateNativeMediaPlayer((handler, info) => {
@@ -4701,11 +6764,12 @@ export struct WatchPage {
           // 原生 SABR 播放出画后隐藏底层 Web，移除与 XComponent 视频层重叠的 RosenWeb SurfaceNode，
           // 减少 Render Service HWC 硬件直通合成干扰（同时保持 Web 实例存活供 JS/切换视频使用）。
           .visibility((this.showsPauseCover() && !this.usesNativePlayback()) ||
-            (this.usesNativePlayback() && this.nativeVisible && !!this.sabrSession) ? Visibility.Hidden : Visibility.Visible)
+            (this.usesNativePlayback() && this.nativeVisible && !!this.sabrLike()) ? Visibility.Hidden : Visibility.Visible)
           .accessibilityLevel(this.usesNativePlayback() ? 'no-hide-descendants' : 'auto')
           .hitTestBehavior(this.usesNativePlayback() ? HitTestMode.None : HitTestMode.Default)
           .parallelGesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined })
-            .onAction(() => this.tapVideo()))
+            .onAction((event: GestureEvent) =>
+              this.tapVideo(event.fingerList.length > 0 ? event.fingerList[0].localX : undefined)))
         }
         if (this.params?.localPath || AppStorage.get<string>('mseSource') === 'rolling') {
           XComponent({ id: 'app-native-video-' + this.initialVideo.id, type: XComponentType.SURFACE, controller: this.nativeSurface })
@@ -4718,16 +6782,18 @@ export struct WatchPage {
             .width('100%').height('100%').renderFit(RenderFit.RESIZE_CONTAIN)
             .onAreaChange((_oldArea: Area, area: Area) => this.updateNativeSurface(area))
             .zIndex(this.usesNativePlayback() ? 1 : -1)
-            .gesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined }).onAction(() => {
-              if (this.minimized) {
-                this.minimized = false;
-                this.showVideoControls();
-              } else if (this.initialVideo.shorts) {
-                this.tapVideo();
-              } else {
-                this.showVideoControls();
-              }
-            }))
+            .gesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined })
+              .onAction((event: GestureEvent) => {
+                const tapX = event.fingerList.length > 0 ? event.fingerList[0].localX : undefined;
+                if (this.minimized) {
+                  this.minimized = false;
+                  this.showVideoControls();
+                } else if (this.initialVideo.shorts) {
+                  this.tapVideo(tapX);
+                } else {
+                  this.showVideoControls();
+                }
+              }))
         }
         if (!this.initialVideo.shorts && !this.params?.localPath && !this.initialLoadDone &&
           !this.usingDirectPlayer && !this.playerError) {
@@ -4746,7 +6812,8 @@ export struct WatchPage {
           LoadingProgress().width(36).height(36).color(SURFACE).zIndex(3)
             .accessibilityText(tr('正在缓冲视频', this.uiLocale))
         }
-        if (this.playerError && (this.initialVideo.shorts || this.params?.localPath)) {
+        if (this.playerError && !this.minimized && !this.standby) {
+          // 批3：加载失败错误态+重试入口在播放器区内展示（原来仅 Shorts/本地）。
           Column({ space: 8 }) {
             Text(this.playerError).fontSize(14).fontColor(SURFACE).textAlign(TextAlign.Center)
             Button(tr('重试', this.uiLocale)).onClick(() => this.manualPlayerRetry())
@@ -4776,6 +6843,24 @@ export struct WatchPage {
         }.width('100%').margin({ bottom: this.videoControlsVisible ? 58 : 24 })
           .zIndex(2).hitTestBehavior(HitTestMode.Transparent)
       }
+      if (this.initialVideo.shorts && !this.minimized && !this.systemPip && !this.standby &&
+        !this.videoControlsVisible && this.duration > 0) {
+        // 批4：YouTube Shorts 风格底部常显细进度条；overlay 打开时让位给完整进度条。
+        Stack({ alignContent: Alignment.Start }) {
+          Column().width('100%').height(2).backgroundColor('#40FFFFFF')
+          Column().width((this.duration > 0 ?
+            Math.min(100, Math.max(0, this.playbackTime / this.duration * 100)).toFixed(1) : '0') + '%')
+            .height(2).backgroundColor(SURFACE)
+        }.width('100%').height(2).hitTestBehavior(HitTestMode.None).zIndex(2)
+          .accessibilityText(tr('播放进度', this.uiLocale))
+      }
+      if (this.initialVideo.shorts && !this.minimized && !this.standby && this.shortsSeekHint.length > 0) {
+        // 批4：双击 ±5s 方向提示（约 0.65s 自动消失）。
+        Text(this.shortsSeekHint).fontSize(15).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+          .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+          .backgroundColor('#66000000').borderRadius(16)
+          .hitTestBehavior(HitTestMode.None).zIndex(3)
+      }
       if (!this.minimized && (this.videoControlsVisible || this.officialControls || this.usingDirectPlayer ||
         this.playerError)) {
         Navigation()
@@ -4784,7 +6869,7 @@ export struct WatchPage {
           .hideBackButton(true)
           .hideToolBar(true)
           .title({ builder: this.videoHeader, height: 42 }, { backgroundColor: Color.Transparent })
-          .height(42).width('100%').position({ x: 0, y: 25 }).backgroundColor(Color.Transparent)
+          .height(42).width('100%').position({ x: 0, y: 25 + this.headerInsetVp }).backgroundColor(Color.Transparent)
           .transition(TransitionEffect.OPACITY)
           .onTouch(() => this.showVideoControls())
       }
@@ -4834,10 +6919,52 @@ export struct WatchPage {
           }.alignItems(HorizontalAlign.Start)
         }.width('100%').justifyContent(FlexAlign.Start)
           .padding({ left: 10, right: 10 })
-          .margin({ bottom: (this.videoControlsVisible ? 48 : 12) + (this.fullscreen ? 4 : 0) })
+          .margin({
+            bottom: (this.videoControlsVisible ? 48 : 12) + (this.fullscreen ? 4 : 0) +
+              (this.livePortraitBarActive() ? 46 : 0)
+          })
           .hitTestBehavior(HitTestMode.None).zIndex(2)
       }
-      if (this.subtitleText && this.subtitlesEnabled && !this.minimized) {
+      if (this.livePortraitBarActive()) {
+        // 竖屏直播沉浸：抖音式底部聊天入口 + 弹幕开关。
+        Row({ space: 10 }) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.message')).fontSize(15).fontColor(['#B3FFFFFF'])
+              Text(tr('说点什么…', this.uiLocale)).fontSize(13).fontColor('#B3FFFFFF').maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.constraintSize({ maxWidth: 190 })
+          }.height(38).padding({ left: 14, right: 18 }).backgroundColor(PLAYER_LEGACY_SCRIM)
+            .accessibilityText(tr('打开直播聊天', this.uiLocale))
+            .onClick(() => this.openLiveChat())
+          Button(tr('弹幕', this.uiLocale), { type: ButtonType.Capsule })
+            .height(38).fontSize(13)
+            .fontColor(this.liveOverlayOn ? SURFACE : '#B3FFFFFF')
+            .backgroundColor(this.liveOverlayOn ? this.accent : PLAYER_LEGACY_SCRIM)
+            .accessibilityText(tr('弹幕', this.uiLocale) + (this.liveOverlayOn ? ' ✓' : ''))
+            .onClick(() => this.toggleLiveOverlay())
+        }.width('100%').justifyContent(FlexAlign.Start)
+          .padding({ left: 12, right: 12 }).margin({ bottom: 16 }).zIndex(2)
+      }
+      if (this.livePortrait && this.fullscreen && this.liveChat && !this.minimized && !this.standby &&
+        !this.systemPip && !this.videoControlsVisible && !this.commentsOpen && !this.officialControls &&
+        !this.usingDirectPlayer) {
+        // 竖屏直播沉浸：左上角常显 LIVE 徽标 + 实时观看人数。
+        Row({ space: 7 }) {
+          Text('LIVE').fontSize(10).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+            .backgroundColor('#E62E2E').borderRadius(4).padding({ left: 5, right: 5, top: 2, bottom: 2 })
+          if (this.liveViewers) {
+            Text(this.liveViewers).fontSize(11).fontColor('#CCFFFFFF').maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 150 })
+              .accessibilityText(this.liveViewers)
+          }
+        }.alignItems(VerticalAlign.Center)
+          .padding({ left: 6, right: 9, top: 4, bottom: 4 })
+          .backgroundColor('#40000000').borderRadius(13)
+          .position({ x: 12, y: this.headerInsetVp + 10 }).zIndex(2)
+          .hitTestBehavior(HitTestMode.None)
+      }
+      if (this.subtitleText && (this.subtitlesEnabled || this.subtitleAutoOn) && !this.minimized) {
         Text(this.subtitleText)
           .fontSize(this.fullscreen ? 20 : 16)
           .fontColor(SURFACE)
@@ -4852,8 +6979,29 @@ export struct WatchPage {
             bottom: (this.videoControlsVisible && !this.officialControls && !this.usingDirectPlayer ? 44 : 14) +
               (this.fullscreen ? 6 : 0)
           })
+          .offset({ x: this.clampedSubtitleOffsetX(), y: -this.clampedSubtitleLift() })
           .zIndex(2)
-          .hitTestBehavior(HitTestMode.None)
+          .onClick(() => this.showVideoControls())
+          .gesture(PanGesture({ fingers: 1, distance: 2 })
+            .onActionStart((event: GestureEvent) => {
+              this.subtitleDragging = true;
+              this.subtitleLiftDragOrigin = this.subtitleLift;
+              this.subtitleOffsetXDragOrigin = this.subtitleOffsetX;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              this.subtitleLift = this.clampSubtitleLift(this.subtitleLiftDragOrigin - event.offsetY);
+              this.subtitleOffsetX = this.clampSubtitleOffsetX(this.subtitleOffsetXDragOrigin + event.offsetX);
+            })
+            .onActionEnd(() => {
+              this.subtitleDragging = false;
+              this.subtitleLift = this.clampSubtitleLift(this.subtitleLift);
+              this.subtitleOffsetX = this.clampSubtitleOffsetX(this.subtitleOffsetX);
+              AppStorage.setOrCreate('subtitleLift', this.subtitleLift);
+              AppStorage.setOrCreate('subtitleOffsetX', this.subtitleOffsetX);
+            })
+            .onActionCancel(() => {
+              this.subtitleDragging = false;
+            }))
           .accessibilityText(this.subtitleText)
       }
     }.width('100%').layoutWeight(this.fullscreen || this.minimized || this.initialVideo.shorts ? 1 : 0)
@@ -4874,7 +7022,7 @@ export struct WatchPage {
       .parallelGesture(PanGesture({ direction: PanDirection.Vertical, distance: this.initialVideo.shorts ? 6 : 18 })
         .onActionStart(event => {
           if (event && this.initialVideo.shorts && !this.standby && !this.minimized &&
-            !this.commentsOpen && !this.menu && !this.dragging) {
+            !this.commentsOpen && !this.menu && !this.dragging && !this.subtitleDragging) {
             this.followingShortDrag = this.onShortDragStart();
             if (this.followingShortDrag) {
               this.onShortDragMove(event.offsetY);
@@ -4894,7 +7042,8 @@ export struct WatchPage {
             } else {
               this.onShortDragCancel();
             }
-          } else if (event && !this.dragging && (!this.initialVideo.shorts || this.minimized)) {
+          } else if (event && !this.dragging && !this.subtitleDragging &&
+            (!this.initialVideo.shorts || this.minimized)) {
             this.handleVideoSwipe(event.offsetY);
           }
         })
@@ -4943,16 +7092,29 @@ export struct WatchPage {
     this.subtitleText = '';
     this.subtitleTrackLabel = '';
     this.subtitleFailed = false;
+    this.subtitleAutoOn = false;
     this.activeSubtitleTrack = undefined;
     this.stopSubtitleTimer();
     if (!this.subtitlesEnabled) {
+      // 用户偏好为关：先做轻量语言检测，仅非本应用语言视频自动开启（本视频）。
+      this.detectForeignSubtitles(id, seq);
       return;
     }
+    this.startSubtitlePreparation(id, seq);
+  }
+
+  /** 字幕开启后的完整准备流程（用户偏好开启，或外语视频检测后自动开启）。 */
+  private startSubtitlePreparation(id: string, seq: number): void {
     this.subtitleBusy = true;
     hilog.info(0x0, TAG, 'prepareSubtitles for %{public}s', id);
     const cookie = this.youtubeCookie();
     const webViewPost = (url: string, jsonBody: string): Promise<string> => this.postViaMainWebView(url, jsonBody);
-    fetchSubtitleTracks(id, cookie, webViewPost).then((tracks: SubtitleTrack[]) => {
+    const webViewPlayerCaptions = (): Promise<string> => this.evalInMainWebView(
+      '(function(){try{var p=document.getElementById("movie_player");'
+      + 'if(p&&p.getPlayerResponse){var c=p.getPlayerResponse().captions;'
+      + 'if(c&&c.playerCaptionsTracklistRenderer){return JSON.stringify(c.playerCaptionsTracklistRenderer);}}}'
+      + 'catch(e){}return ""})()');
+    fetchSubtitleTracks(id, cookie, webViewPost, webViewPlayerCaptions).then((tracks: SubtitleTrack[]) => {
       if (seq !== this.subtitleSeq) {
         return;
       }
@@ -4977,6 +7139,59 @@ export struct WatchPage {
       this.subtitleBusy = false;
       this.subtitleFailed = true;
     });
+  }
+
+  /**
+   * 字幕偏好关闭时检测视频原声语言：非本应用语言视频仅本视频自动开启字幕。
+   * 只用主 WebView 页内播放器的 captions eval（零额外网络请求）；
+   * 用户本次会话内显式关闭过字幕则不再自动开（subtitleForeignAutoOff 会话级抑制）。
+   */
+  private async detectForeignSubtitles(id: string, seq: number): Promise<void> {
+    if (AppStorage.get<boolean>('subtitleForeignAutoOff') === true) {
+      return;
+    }
+    for (let attempt = 0; attempt < 12 && seq === this.subtitleSeq && id === this.subtitleVideoId; attempt++) {
+      const raw = await this.evalInMainWebView(
+        '(function(){try{var p=document.getElementById("movie_player");'
+        + 'if(p&&p.getPlayerResponse){var c=p.getPlayerResponse().captions;'
+        + 'if(c&&c.playerCaptionsTracklistRenderer){return JSON.stringify(c.playerCaptionsTracklistRenderer);}}}'
+        + 'catch(e){}return ""})()').catch(() => '');
+      if (seq !== this.subtitleSeq || id !== this.subtitleVideoId) {
+        return;
+      }
+      if (raw.length > 0) {
+        const lang = detectOriginalTrackLanguage(raw);
+        if (lang.length > 0 && !isSameSubtitleLanguage(lang, this.uiLocale)) {
+          hilog.info(0x0, TAG, 'Foreign video %{public}s lang=%{public}s; auto-enabling subtitles', id, lang);
+          this.subtitleAutoOn = true;
+          this.startSubtitlePreparation(id, seq);
+        }
+        return;
+      }
+      await new Promise<void>(resolve => { setTimeout(resolve, 700); });
+    }
+  }
+
+  /** 字幕上移量钳制：0（原位，防遮挡边距生效）到播放器顶部减安全余量。 */
+  private clampSubtitleLift(lift: number): number {
+    const areaHeight = this.playerAreaHeight > 0 ? this.playerAreaHeight : this.availableHeight;
+    const maxLift = Math.max(0, areaHeight - 80);
+    return Math.min(Math.max(0, lift), maxLift);
+  }
+
+  private clampedSubtitleLift(): number {
+    return this.clampSubtitleLift(this.subtitleLift);
+  }
+
+  /** 字幕横移钳制：以水平居中为原点，左右限制在播放器区域内。 */
+  private clampSubtitleOffsetX(offsetX: number): number {
+    const areaWidth = this.playerAreaWidth > 0 ? this.playerAreaWidth : this.availableWidth;
+    const maxX = Math.max(0, areaWidth / 2 - 50);
+    return Math.min(Math.max(-maxX, offsetX), maxX);
+  }
+
+  private clampedSubtitleOffsetX(): number {
+    return this.clampSubtitleOffsetX(this.subtitleOffsetX);
   }
 
   /** 复用内嵌 WebView 的 YouTube 会话 cookie（含 visitor 标识），绕过纯 HTTP 客户端的 bot 检查。 */
@@ -5104,7 +7319,7 @@ export struct WatchPage {
   /** 预热：装捕获 hook + 预加载 captions 模块并立即关闭渲染
    * （模块默认请求提前启动 pot 铸造约 17s；track={} 不渲染，避免露出默认语言字幕）。 */
   private warmPlayerCaptions(): void {
-    if (!this.subtitlesEnabled || !this.canFetchViaMainWebView()) {
+    if ((!this.subtitlesEnabled && !this.subtitleAutoOn) || !this.canFetchViaMainWebView()) {
       return;
     }
     this.setWebRenderActive(true);
@@ -5500,12 +7715,22 @@ export struct WatchPage {
     this.menu = '';
     this.subtitlesEnabled = true;
     AppStorage.setOrCreate('subtitlesEnabled', true);
+    this.subtitleAutoOn = false;
     const seq = ++this.subtitleSeq;
     this.subtitleCues = [];
     this.subtitleText = '';
     this.subtitleTrackLabel = '';
     this.activeSubtitleTrack = undefined;
     this.subtitleFailed = false;
+    if (this.subtitleTracks.length === 0) {
+      // 字幕偏好关闭期间未抓取过轨道（首次开启）：走完整准备流程。
+      if (this.params?.id) {
+        this.prepareSubtitles(this.params.id);
+      } else {
+        this.subtitleFailed = true;
+      }
+      return;
+    }
     const track = pickSubtitleTrack(this.subtitleTracks, this.uiLocale);
     if (!track) {
       this.subtitleFailed = this.subtitleTracks.length === 0;
@@ -5526,6 +7751,9 @@ export struct WatchPage {
     this.menu = '';
     this.subtitlesEnabled = false;
     AppStorage.setOrCreate('subtitlesEnabled', false);
+    this.subtitleAutoOn = false;
+    // 用户显式关闭：本次会话内不再对任何视频自动开启字幕。
+    AppStorage.setOrCreate('subtitleForeignAutoOff', true);
     this.subtitleText = '';
     this.stopSubtitleTimer();
     this.hidePlayerCaptions();
@@ -5549,7 +7777,7 @@ export struct WatchPage {
 
   /** 200ms 刷新当前 cue：原生路径用播放器时钟，Web 路径在轮询间隔内插值。 */
   private tickSubtitles(): void {
-    if (this.subtitleCues.length === 0 || !this.subtitlesEnabled) {
+    if (this.subtitleCues.length === 0 || (!this.subtitlesEnabled && !this.subtitleAutoOn)) {
       return;
     }
     const now = Date.now();
@@ -5598,7 +7826,7 @@ export struct WatchPage {
       } else if (this.subtitleFailed) {
         Text(this.subtitleTracks.length > 0 ? tr('字幕加载失败，请重试', this.uiLocale) :
           tr('未找到可用字幕', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
-      } else if (!this.subtitlesEnabled || this.subtitleCues.length === 0) {
+      } else if ((!this.subtitlesEnabled && !this.subtitleAutoOn) || this.subtitleCues.length === 0) {
         Text(tr('字幕已关闭', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
       } else {
         Text(tr('当前：', this.uiLocale) + this.subtitleTrackLabel).fontSize(13)
@@ -5754,15 +7982,22 @@ export struct WatchPage {
   qualityOption(value: string, label: string) {
     Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Row() {
-        Text(label).fontSize(14).fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(label).fontSize(13).fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Blank()
         if (this.isQualityOptionSelected(value)) {
-          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(15).fontColor([this.accent])
+          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(14).fontColor([this.accent])
         }
       }.width('100%')
-    }.height(34).width('100%')
+    }.height(30).width('100%')
       .accessibilityText(label + (this.isQualityOptionSelected(value) ? tr('，已选中', this.uiLocale) : ''))
       .onClick(() => this.choosePlaybackQuality(value))
+  }
+
+  /** 画质菜单双列拆分：0=左列（前一半），1=右列（后一半）。 */
+  private qualityMenuColumn(column: number): SettingChoice[] {
+    const half = Math.ceil(this.supportedQualities.length / 2);
+    return column === 0 ? this.supportedQualities.slice(0, half) :
+      this.supportedQualities.slice(half);
   }
 
   @Builder
@@ -5770,19 +8005,32 @@ export struct WatchPage {
     Column({ space: 4 }) {
       Text(this.nativeVideoHeight > 0 ? tr('当前画质 · ', this.uiLocale) + this.currentQualityLabel() : tr('画质', this.uiLocale))
         .fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK).margin({ bottom: 4 })
+      this.qualityOption('auto', tr('自动', this.uiLocale))
       Scroll() {
-        Column({ space: 2 }) {
-          this.qualityOption('auto', tr('自动', this.uiLocale))
-          ForEach(this.supportedQualities, (option: SettingChoice) => {
-            this.qualityOption(option.value, option.label)
-          }, (option: SettingChoice) => option.value)
-        }.width('100%')
-      }.width('100%').constraintSize({ maxHeight: 240 }).scrollBar(BarState.Auto)
+        Row({ space: 2 }) {
+          Column({ space: 2 }) {
+            ForEach(this.qualityMenuColumn(0), (option: SettingChoice) => {
+              this.qualityOption(option.value, option.label)
+            }, (option: SettingChoice) => option.value)
+          }.layoutWeight(1)
+          Column({ space: 2 }) {
+            ForEach(this.qualityMenuColumn(1), (option: SettingChoice) => {
+              this.qualityOption(option.value, option.label)
+            }, (option: SettingChoice) => option.value)
+          }.layoutWeight(1)
+        }
+      }.width('100%').constraintSize({ maxHeight: this.qualityMenuMaxHeight() }).scrollBar(BarState.Auto)
       if (this.supportedQualities.length === 0) {
         Text(tr('等待片源提供可选清晰度', this.uiLocale)).fontSize(12).fontColor(SECONDARY)
       }
-    }.width(210).padding(12).borderRadius(24)
+    }.width(236).padding(12).borderRadius(24)
     .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.popup_material'))
+  }
+
+  /** 画质菜单滚动区高度：随播放器区域自适应（锚点在顶部 header，向下弹出），防竖屏溢出屏幕。 */
+  private qualityMenuMaxHeight(): number {
+    const areaHeight = this.playerAreaHeight > 0 ? this.playerAreaHeight : this.availableHeight;
+    return Math.max(120, Math.min(320, areaHeight - 90));
   }
 
   @Builder
@@ -5884,7 +8132,6 @@ export struct WatchPage {
       this.statsRow(tr('丢帧', this.uiLocale), this.statsDroppedFrames.toString())
       this.statsRow(tr('解码', this.uiLocale), this.statsDecoder || '—')
       this.statsRow('HDR', this.statsHdr || '—')
-      this.statsRow(tr('超分', this.uiLocale), this.statsSuperResolution || '—')
       Divider().strokeWidth(0.5).color('#33FFFFFF').margin({ top: 2, bottom: 2 })
       Canvas(this.statsCanvasContext)
         .width('100%').height(40)
@@ -5999,31 +8246,69 @@ export struct WatchPage {
       return;
     }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-    if (!context || !this.params?.id || this.duration <= 0 || this.liveChat) {
+    if (!context || !this.params?.id || this.liveChat) {
       this.showPipMessage(tr('此视频暂时无法下载', this.uiLocale));
       return;
     }
-    this.downloadPercent = 0;
-    hilog.info(0, 'Downloads', 'Download started');
-    this.downloadController = new webview.WebviewController();
-    this.videoDownload = new VideoDownload(context);
-    this.downloadMounted = true;
-  }
-
-  private async collectDownload(): Promise<void> {
-    const task = this.videoDownload;
-    const id = this.params?.id;
-    if (!task || !id) {
+    if (this.duration <= 0) {
+      // 起播中点下载：时长尚未上报（视频仍可下载，隐藏页自会取时长），
+      // 最多等 10s 再放行/拒绝，避免"刚进页点下载即被拒"。
+      this.showPipMessage(tr('正在准备下载…', this.uiLocale));
+      this.awaitDownloadReady(context, 0);
       return;
     }
-    const currentIndex = this.currentQualityIndex();
-    const quality = baseQualityOf(currentIndex >= 0 ? this.supportedQualities[currentIndex].value : '');
-    const height = nominalHeightOfQuality(quality);
+    this.startVideoDownload(context);
+  }
+
+  private awaitDownloadReady(context: common.UIAbilityContext, attempt: number): void {
+    if (this.videoDownload || !this.params?.id) {
+      return;
+    }
+    if (this.duration > 0) {
+      this.startVideoDownload(context);
+      return;
+    }
+    if (attempt >= 20 || this.liveChat) {
+      this.showPipMessage(tr('此视频暂时无法下载', this.uiLocale));
+      return;
+    }
+    setTimeout(() => this.awaitDownloadReady(context, attempt + 1), 500);
+  }
+
+  private startVideoDownload(context: common.UIAbilityContext): void {
+    const id = this.params?.id;
+    if (!id) {
+      this.showPipMessage(tr('此视频暂时无法下载', this.uiLocale));
+      return;
+    }
+    // shorts 已完整缓存（播放期写透落盘）时零网络直拷；否则要求本视频的原生 SABR 上下文。
+    const cached = this.initialVideo.shorts ? cachedShortsMedia(context.cacheDir, id) : undefined;
+    if (!cached && (this.sabrDlVideoId !== id || !this.sabrDlSeed || !this.sabrDlSpec)) {
+      hilog.info(0x0, 'Downloads', 'download unavailable: no native context for %{public}s', id);
+      this.showPipMessage(tr('此视频暂时无法下载', this.uiLocale));
+      return;
+    }
+    this.downloading = true;
+    this.downloadPercent = 0;
+    hilog.info(0, 'Downloads', 'Download started (native SABR) cached=%{public}s', cached ? 'yes' : 'no');
+    this.videoDownload = new VideoDownload(context);
+    this.runNativeDownload(id, this.duration, cached);
+  }
+
+  private async runNativeDownload(id: string, durationSec: number, cachedPath: string | undefined): Promise<void> {
+    const task = this.videoDownload;
+    if (!task) {
+      return;
+    }
+    const source: SabrDownloadSource = {
+      seed: cachedPath ? undefined : this.sabrDlSeed,
+      umpUrl: cachedPath ? undefined : this.sabrDlUrl,
+      ua: cachedPath ? undefined : this.sabrDlUa,
+      spec: cachedPath ? undefined : this.sabrDlSpec,
+      cachedMediaPath: cachedPath
+    };
     try {
-      this.downloadController.loadUrl(youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id +
-        '&t=0&appStart=0' + (height > 0 ? '&appHeight=' + height.toString() : '') +
-        (quality ? '&appQuality=' + quality : '')));
-      const saved = await task.save(this.downloadController, id, this.title, this.channel, (percent: number) => {
+      const saved = await task.save(source, id, this.title, this.channel, durationSec, (percent: number) => {
         this.downloadPercent = percent;
       });
       if (saved) {
@@ -6031,28 +8316,29 @@ export struct WatchPage {
         this.showPipMessage(tr('已保存到「我的」→「下载」', this.uiLocale));
       }
     } catch (error) {
-      hilog.warn(0, 'Downloads', 'Download did not complete: %{public}s', String(error));
+      const err = error as BusinessError;
+      hilog.warn(0, 'Downloads', 'Download did not complete: %{public}s', err.message ?? String(error));
       this.showPipMessage(tr('无法完成此视频的下载', this.uiLocale));
     } finally {
       if (this.videoDownload === task) {
-        this.downloadMounted = false;
+        this.downloading = false;
         this.videoDownload = undefined;
       }
     }
   }
 
-  /** B 站风格等宽互动按钮：点赞/点踩/分享/下载。 */
+  /** B 站风格等宽互动按钮：点赞/点踩/翻译/下载。必须单对象字面量传参（按引用），状态变化才会刷新。 */
   @Builder
-  pillAction(symbol: Resource, label: string, spoken: string, active: boolean, run: () => void) {
+  pillAction(opt: PillActionOption) {
     Button({ type: ButtonType.Capsule }) {
       Row({ space: 5 }) {
-        SymbolGlyph(symbol).fontSize(17).fontColor([active ? this.accent : INK])
-        if (label) {
-          Text(label).fontSize(12).fontColor(active ? this.accent : INK).maxLines(1)
+        SymbolGlyph(opt.symbol).fontSize(17).fontColor([opt.active ? this.accent : INK])
+        if (opt.label) {
+          Text(opt.label).fontSize(12).fontColor(opt.active ? this.accent : INK).maxLines(1)
         }
       }
     }.layoutWeight(1).height(40).backgroundColor(PALE)
-      .accessibilityText(spoken).onClick(run)
+      .accessibilityText(opt.spoken).onClick(opt.run)
   }
 
   /** UP 主信息卡：圆形头像 + 频道名 + 订阅按钮。 */
@@ -6066,8 +8352,14 @@ export struct WatchPage {
         Text(this.channel.slice(0, 1)).width(40).height(40).fontSize(16).fontColor(this.accent)
           .textAlign(TextAlign.Center).borderRadius(20).backgroundColor(PALE)
       }
-      Text(this.channel).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-        .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Column({ space: 2 }) {
+        Text(this.channel).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.subscriberCount) {
+          Text(this.subscriberCount).fontSize(11).fontColor(SECONDARY)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       Button(this.subscribed ? tr('已订阅', this.uiLocale) : tr('订阅', this.uiLocale), { type: ButtonType.Capsule })
         .height(32).padding({ left: 14, right: 14 }).fontSize(13)
         .fontColor(this.subscribed ? SECONDARY : SURFACE)
@@ -6080,7 +8372,7 @@ export struct WatchPage {
       .onClick(() => this.openChannel())
   }
 
-  /** 简介块：标题 + 复制按钮 + 可折叠描述文本。 */
+  /** 简介块：标题 + 复制按钮 + 描述全文。 */
   @Builder
   descriptionBlock() {
     Column({ space: 9 }) {
@@ -6094,8 +8386,7 @@ export struct WatchPage {
       }.width('100%')
       Text(this.displayDescription())
         .fontSize(13).lineHeight(20).fontColor(SECONDARY).width('100%')
-        .maxLines(this.descriptionOpen ? 9999 : 3)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .maxLines(9999)
         .copyOption(CopyOptions.LocalDevice)
       if (this.descriptionTranslation) {
         Button(this.descriptionShowOriginal ? tr('显示翻译', this.uiLocale) : tr('显示原文', this.uiLocale),
@@ -6103,11 +8394,6 @@ export struct WatchPage {
           .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
           .onClick(() => this.toggleDescriptionOriginal())
       }
-      Button(this.descriptionOpen ? tr('收起简介', this.uiLocale) : tr('展开简介', this.uiLocale),
-        { buttonStyle: ButtonStyleMode.TEXTUAL })
-        .fontSize(13).height(30).padding({ left: 0, right: 8 }).fontColor(this.accent)
-        .accessibilityText(this.descriptionOpen ? tr('收起简介', this.uiLocale) : tr('展开简介', this.uiLocale))
-        .onClick(() => { this.descriptionOpen = !this.descriptionOpen; })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -6264,23 +8550,13 @@ export struct WatchPage {
           Row({ space: 8 }) {
             Text(this.displayTitle() || tr('视频详情', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold)
               .fontColor(INK).layoutWeight(1).textAlign(TextAlign.Start)
-              .maxLines(this.descriptionOpen ? 7 : 2)
+              .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
               SymbolGlyph($r('sys.symbol.arrowshape_turn_up_right')).fontSize(15).fontColor([SECONDARY])
             }.width(32).height(32).accessibilityText(tr('在浏览器打开', this.uiLocale))
               .onClick(() => this.openOfficialVideo())
           }.width('100%').alignItems(VerticalAlign.Top)
-          if (this.titleTranslation) {
-            Button(this.titleShowOriginal ? tr('显示翻译', this.uiLocale) : tr('显示原文', this.uiLocale),
-              { buttonStyle: ButtonStyleMode.TEXTUAL })
-              .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
-              .onClick(() => this.toggleTitleOriginal())
-          } else if (!this.autoTranslate) {
-            Button(tr('翻译', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
-              .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
-              .onClick(() => this.scheduleTitleTranslation(true))
-          }
           if (this.views || this.liveViewers) {
             Row({ space: 10 }) {
               if (this.views) {
@@ -6293,28 +8569,53 @@ export struct WatchPage {
             }.width('100%')
           }
           Row({ space: 10 }) {
-            this.pillAction(this.liked ? $r('sys.symbol.hand_thumbsup_fill') : $r('sys.symbol.hand_thumbsup'),
-              this.likes ? this.likes : tr('点赞', this.uiLocale),
-              this.liked ? tr('取消点赞', this.uiLocale) : tr('点赞', this.uiLocale), this.liked, () => this.interact('like'))
-            this.pillAction(this.disliked ? $r('sys.symbol.hand_thumbsdown_fill') : $r('sys.symbol.hand_thumbsdown'),
-              tr('点踩', this.uiLocale), this.disliked ? tr('取消点踩', this.uiLocale) : tr('点踩', this.uiLocale),
-              this.disliked, () => this.interact('dislike'))
-            this.pillAction($r('sys.symbol.share'), tr('分享', this.uiLocale), tr('分享', this.uiLocale),
-              false, () => this.shareVideo())
-            this.pillAction($r('sys.symbol.arrow_down_to_line'), tr('下载', this.uiLocale), tr('下载', this.uiLocale),
-              false, () => this.requestVideoDownload())
+            this.pillAction({
+              symbol: this.liked ? $r('sys.symbol.hand_thumbsup_fill') : $r('sys.symbol.hand_thumbsup'),
+              label: this.likes ? this.likes : tr('点赞', this.uiLocale),
+              spoken: this.liked ? tr('取消点赞', this.uiLocale) : tr('点赞', this.uiLocale),
+              active: this.liked,
+              run: () => this.interact('like')
+            })
+            this.pillAction({
+              symbol: this.disliked ? $r('sys.symbol.hand_thumbsdown_fill') : $r('sys.symbol.hand_thumbsdown'),
+              label: tr('点踩', this.uiLocale),
+              spoken: this.disliked ? tr('取消点踩', this.uiLocale) : tr('点踩', this.uiLocale),
+              active: this.disliked,
+              run: () => this.interact('dislike')
+            })
+            this.pillAction({
+              symbol: $r('sys.symbol.translate'),
+              label: this.titleTranslationBusy ? tr('翻译中…', this.uiLocale) :
+              (this.titleTranslation ? (this.titleShowOriginal ? tr('译文', this.uiLocale) : tr('原文', this.uiLocale)) :
+              tr('翻译', this.uiLocale)),
+              spoken: tr('翻译', this.uiLocale),
+              active: !!this.titleTranslation && !this.titleShowOriginal,
+              run: () => {
+                if (this.titleTranslation) {
+                  this.toggleTitleOriginal()
+                  // 与首次翻译联动一致：恢复/再显译文时简介跟随标题。
+                  this.descriptionShowOriginal = this.titleShowOriginal
+                } else {
+                  this.scheduleTitleTranslation(true)
+                }
+              }
+            })
+            this.pillAction({
+              symbol: this.downloading ? $r('sys.symbol.xmark') : $r('sys.symbol.arrow_down_to_line'),
+              label: this.downloading ? this.downloadPercent.toString() + '%' : tr('下载', this.uiLocale),
+              spoken: this.downloading ? tr('取消', this.uiLocale) : tr('下载', this.uiLocale),
+              active: this.downloading,
+              run: () => {
+                if (this.downloading) {
+                  this.videoDownload?.cancel()
+                } else {
+                  this.requestVideoDownload()
+                }
+              }
+            })
           }.width('100%')
           if (this.channel) {
             this.channelCard()
-          }
-          if (this.downloadMounted) {
-            Row() {
-              Text(this.downloadPercent >= 100 ? tr('正在保存到土豆皮', this.uiLocale) :
-                tr('正在下载 ', this.uiLocale) + this.downloadPercent.toString() + '%')
-                .fontSize(13).fontColor(SECONDARY).layoutWeight(1)
-              Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(32)
-                .onClick(() => this.videoDownload?.cancel())
-            }.width('100%')
           }
           if (this.feedback) {
             Text(this.feedback).fontSize(13).fontColor(SECONDARY)
@@ -6642,20 +8943,7 @@ export struct WatchPage {
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-       if (this.downloadMounted) {
-         Web({ src: '', controller: this.downloadController })
-           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(false)
-           .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-           .javaScriptOnDocumentStart(this.downloadScripts())
-           .enableWebAVSession(false)
-          .onControllerAttached(() => {
-            this.downloadController.setAudioMuted(true);
-            this.collectDownload();
-          })
-          .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
-          .accessibilityLevel('no-hide-descendants')
-      }
-      if (this.params?.id && !this.params.localPath && !this.standby && this.detailsAllowed) {
+       if (this.params?.id && !this.params.localPath && !this.standby && this.detailsAllowed) {
         Web({ src: youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + this.params.id), controller: this.detailsController })
           .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
@@ -6667,6 +8955,15 @@ export struct WatchPage {
             if (event?.url.startsWith(EMBED_ORIGIN + '/watch?')) {
               this.detailsReady = true;
               this.beginDetails();
+              this.retryNativeDetailsViaRelay();
+              return;
+            }
+            // 批4：Shorts 的 /watch 被 302 到 /shorts/<id>——watch DOM 不存在，
+            // 但页面仍是 www.youtube.com 同源、登录态：标记 relay 可用并消费
+            // 挂起的原生详情重试（评论 token/点赞参数经此就位）。
+            if (event?.url.startsWith(EMBED_ORIGIN + '/shorts/')) {
+              this.relayReady = true;
+              this.retryNativeDetailsViaRelay();
             }
           })
           .onErrorReceive(event => {
@@ -6728,6 +9025,13 @@ export struct WatchPage {
           this.commentsPanel(true)
         }.width('100%').height('68%').borderRadius({ topLeft: 24, topRight: 24 })
           .clip(true).backgroundColor($r('app.color.page_surface')).zIndex(6)
+      }
+      if (this.fullscreen && this.livePortrait && this.liveChatOpen && !this.minimized && !this.systemPip) {
+        // 竖屏直播沉浸：底部弹出的实时聊天面板，可观看也可发言。
+        Column() {
+          this.liveChatPanel(true)
+        }.width('100%').height('62%').borderRadius({ topLeft: 24, topRight: 24 })
+          .clip(true).backgroundColor($r('app.color.page_surface')).zIndex(7)
       }
     }.width('100%').height('100%')
   }

@@ -484,17 +484,28 @@ function parseGtxSegments(body: string): string[] {
   return segments;
 }
 
-/** 段 → 输入行对齐：编号优先，缺失过多时顺序兜底，未覆盖回填原文。 */
+/** 段 → 输入行对齐：编号优先；无编号段视为上一编号行的续译（gtx 把长文本拆成多段返回），
+ *  拼回该行防截断；缺失过多时顺序兜底，未覆盖回填原文。 */
 function alignGtxSegments(segments: string[], texts: string[]): string[] {
   const byId: Map<number, string> = new Map();
   const lineRe = /^(\d+)[\t ]+([\s\S]*)$/;
+  let lastId = 0;
   for (const seg of segments) {
-    const m = lineRe.exec(seg.trim());
+    const trimmed = seg.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const m = lineRe.exec(trimmed);
     if (m) {
       const id = parseInt(m[1], 10);
-      if (id >= 1 && id <= texts.length && !byId.has(id)) {
-        byId.set(id, m[2].trim());
+      if (id >= 1 && id <= texts.length) {
+        byId.set(id, byId.has(id) ? `${byId.get(id)} ${m[2].trim()}` : m[2].trim());
+        lastId = id;
+        continue;
       }
+    }
+    if (lastId >= 1) {
+      byId.set(lastId, byId.has(lastId) ? `${byId.get(lastId)} ${trimmed}` : trimmed);
     }
   }
   if (byId.size >= Math.ceil(texts.length * 0.6)) {

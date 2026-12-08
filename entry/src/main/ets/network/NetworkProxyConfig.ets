@@ -1,7 +1,8 @@
-import { connection } from '@kit.NetworkKit';
+import { connection, http } from '@kit.NetworkKit';
 import { webview } from '@kit.ArkWeb';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '../utils/AppHilog';
 import {
   AppHttpProxySnapshot,
@@ -11,6 +12,7 @@ import {
   HttpProxyOptions
 } from './HttpProxyOptions';
 import { socks5Bridge } from './Socks5Bridge';
+import { tr } from '../i18n/UiLanguage';
 
 const LOG_DOMAIN = 0xFF00;
 const LOG_TAG = 'AppProxy';
@@ -74,6 +76,20 @@ export class NetworkProxyConfig {
   private static store?: preferences.Preferences;
   /** 代理不可用且用户开启自动直连后置位：所有出站流量改走直连。 */
   private static directFallbackActive: boolean = false;
+  /** 运行期健康监控（仅 fallbackDirect 开启时运行）：定时器、序号与连续失败数。 */
+  private static healthTimerId: number = -1;
+  private static healthSeq: number = 0;
+  private static healthFailStreak: number = 0;
+  private static readonly HEALTH_FIRST_CHECK_MS: number = 1000;
+  private static readonly HEALTH_CHECK_INTERVAL_MS: number = 10000;
+  private static readonly HEALTH_QUICK_RECHECK_MS: number = 2000;
+  private static readonly HEALTH_FAIL_STREAK_LIMIT: number = 2;
+  private static readonly HEALTH_PROBE_TIMEOUT_MS: number = 6000;
+  /** 回退直连后的自动恢复监控：定时探测上游，恢复即自动重新应用代理。 */
+  private static recoveryTimerId: number = -1;
+  private static recoverySeq: number = 0;
+  private static readonly RECOVERY_FIRST_PROBE_MS: number = 3000;
+  private static readonly RECOVERY_PROBE_INTERVAL_MS: number = 10000;
 
   /** 在 EntryAbility 启动时调用，初始化同步偏好存储。 */
   static init(context: common.UIAbilityContext): void {
@@ -337,6 +353,7 @@ export class NetworkProxyConfig {
     NetworkProxyConfig.bridgeListenersRegistered = true;
     socks5Bridge.setPortChangeListener((port: number) => NetworkProxyConfig.onBridgePortChanged(port));
     socks5Bridge.setFailureListener((reason: string) => NetworkProxyConfig.onBridgeFuseBlown(reason));
+    socks5Bridge.setUpstreamFailureListener((reason: string) => NetworkProxyConfig.onUpstreamLooksDead(reason));
   }
 
   /** 当前配置是否经 loopback 桥 egress（socks5，或带用户名认证的 http）。 */
@@ -394,6 +411,8 @@ export class NetworkProxyConfig {
     const revision = ++NetworkProxyConfig.revision;
     NetworkProxyConfig.requestedCfg = snapshot;
     NetworkProxyConfig.state = 'applying';
+    NetworkProxyConfig.stopHealthMonitor();
+    NetworkProxyConfig.stopRecoveryMonitor();
     NetworkProxyConfig.directFallbackActive = false;
     HttpProxyOptions.setProvider((): AppHttpProxySnapshot => {
       const current = NetworkProxyConfig.requestedCfg!;
@@ -462,7 +481,7 @@ export class NetworkProxyConfig {
     status.lastApplyOk = false;
     status.lastApplyError = reason;
     status.lastApplyAtMs = Date.now();
-    NetworkProxyConfig.showToast('代理通道不可用，请到网络设置重新应用');
+    NetworkProxyConfig.showToast(tr('代理通道不可用，请到网络设置重新应用'));
   }
 
   /**
@@ -471,6 +490,7 @@ export class NetworkProxyConfig {
    */
   private static fallBackToDirect(reason: string): void {
     NetworkProxyConfig.directFallbackActive = true;
+    NetworkProxyConfig.stopHealthMonitor();
     socks5Bridge.stop();
     NetworkProxyConfig.removeWebViewProxy().catch((e: Error) =>
       logger.warn(`remove webview proxy on fallback failed: ${e.message}`));
@@ -485,7 +505,228 @@ export class NetworkProxyConfig {
     status.lastApplyError = reason;
     status.lastApplyAtMs = Date.now();
     logger.warn(`proxy unavailable, traffic falls back to direct: ${reason}`);
-    NetworkProxyConfig.showToast('代理不可用，已自动切换为直连');
+    NetworkProxyConfig.startRecoveryMonitor();
+    NetworkProxyConfig.showToast(tr('代理不可用，已自动切换为直连'));
+  }
+
+  // ── 运行期上游健康监控（仅 fallbackDirect 开启时激活）─────────────────────
+  // 应用配置只做本地操作（WebView override / setAppHttpProxy / 桥监听），不
+  // 接触上游，因此“配置时活着、之后挂掉”（如代理节点自动切换期间断流）原先
+  // 完全检测不到，自动直连从不触发。现在有两条互补通道：
+  // ① 桥模式事件驱动：上游连续 2 次失败 → onUpstreamLooksDead → 探测确认。
+  // ② 定时兜底：首测 1s、平时 10s 一测；失败后 2s 快速复测，连续 2 败确认。
+  // ③ 回退后自动恢复：回退直连期间持续探测，上游恢复即自动切回代理。
+
+  private static startHealthMonitor(cfg: NetworkProxyConfig): void {
+    NetworkProxyConfig.stopHealthMonitor();
+    NetworkProxyConfig.healthFailStreak = 0;
+    NetworkProxyConfig.scheduleHealthCheck(cfg, NetworkProxyConfig.healthSeq,
+      NetworkProxyConfig.HEALTH_FIRST_CHECK_MS);
+  }
+
+  private static stopHealthMonitor(): void {
+    NetworkProxyConfig.healthSeq++;
+    if (NetworkProxyConfig.healthTimerId >= 0) {
+      clearTimeout(NetworkProxyConfig.healthTimerId);
+      NetworkProxyConfig.healthTimerId = -1;
+    }
+  }
+
+  private static scheduleHealthCheck(cfg: NetworkProxyConfig, seq: number, delayMs: number): void {
+    if (seq !== NetworkProxyConfig.healthSeq) {
+      return;
+    }
+    NetworkProxyConfig.healthTimerId = setTimeout(() => {
+      NetworkProxyConfig.healthTimerId = -1;
+      if (seq !== NetworkProxyConfig.healthSeq) {
+        return;
+      }
+      NetworkProxyConfig.runHealthCheck(cfg, seq);
+    }, delayMs);
+  }
+
+  private static runHealthCheck(cfg: NetworkProxyConfig, seq: number): void {
+    if (seq !== NetworkProxyConfig.healthSeq) {
+      return;
+    }
+    if (NetworkProxyConfig.state !== 'ready') {
+      NetworkProxyConfig.stopHealthMonitor();
+      return;
+    }
+    NetworkProxyConfig.probeUpstream(cfg, NetworkProxyConfig.HEALTH_PROBE_TIMEOUT_MS)
+      .then((alive: boolean) => {
+        if (seq !== NetworkProxyConfig.healthSeq || NetworkProxyConfig.state !== 'ready') {
+          return;
+        }
+        if (alive) {
+          NetworkProxyConfig.healthFailStreak = 0;
+          NetworkProxyConfig.scheduleHealthCheck(cfg, seq, NetworkProxyConfig.HEALTH_CHECK_INTERVAL_MS);
+          return;
+        }
+        NetworkProxyConfig.healthFailStreak++;
+        logger.warn(`proxy health check failed streak=${NetworkProxyConfig.healthFailStreak}`);
+        if (NetworkProxyConfig.healthFailStreak >= NetworkProxyConfig.HEALTH_FAIL_STREAK_LIMIT) {
+          NetworkProxyConfig.fallBackToDirect('proxy health check failed');
+          return;
+        }
+        NetworkProxyConfig.scheduleHealthCheck(cfg, seq, NetworkProxyConfig.HEALTH_QUICK_RECHECK_MS);
+      });
+  }
+
+  // ③ 回退直连后的自动恢复：每 10s（首次 3s）探测一次上游，恢复即自动重新
+  //    应用代理配置。此前回退是单向的，代理节点切换恢复后 App 永远停在直连，
+  //    只能手动重新应用；现在双向自动切换。
+  private static startRecoveryMonitor(): void {
+    NetworkProxyConfig.stopRecoveryMonitor();
+    const cfg = NetworkProxyConfig.requestedCfg;
+    if (!cfg || !cfg.enabled || !cfg.fallbackDirect) {
+      return;
+    }
+    NetworkProxyConfig.scheduleRecoveryProbe(cfg, NetworkProxyConfig.recoverySeq,
+      NetworkProxyConfig.RECOVERY_FIRST_PROBE_MS);
+  }
+
+  private static stopRecoveryMonitor(): void {
+    NetworkProxyConfig.recoverySeq++;
+    if (NetworkProxyConfig.recoveryTimerId >= 0) {
+      clearTimeout(NetworkProxyConfig.recoveryTimerId);
+      NetworkProxyConfig.recoveryTimerId = -1;
+    }
+  }
+
+  private static scheduleRecoveryProbe(cfg: NetworkProxyConfig, seq: number, delayMs: number): void {
+    if (seq !== NetworkProxyConfig.recoverySeq) {
+      return;
+    }
+    NetworkProxyConfig.recoveryTimerId = setTimeout(() => {
+      NetworkProxyConfig.recoveryTimerId = -1;
+      if (seq !== NetworkProxyConfig.recoverySeq) {
+        return;
+      }
+      NetworkProxyConfig.runRecoveryProbe(cfg, seq);
+    }, delayMs);
+  }
+
+  private static runRecoveryProbe(cfg: NetworkProxyConfig, seq: number): void {
+    if (seq !== NetworkProxyConfig.recoverySeq || !NetworkProxyConfig.directFallbackActive) {
+      return;
+    }
+    NetworkProxyConfig.probeUpstream(cfg, NetworkProxyConfig.HEALTH_PROBE_TIMEOUT_MS)
+      .then((alive: boolean) => {
+        if (seq !== NetworkProxyConfig.recoverySeq || !NetworkProxyConfig.directFallbackActive) {
+          return;
+        }
+        if (alive) {
+          logger.info('proxy upstream recovered, re-applying proxy config automatically');
+          NetworkProxyConfig.applySystemAndProviders(cfg);
+          return;
+        }
+        NetworkProxyConfig.scheduleRecoveryProbe(cfg, seq, NetworkProxyConfig.RECOVERY_PROBE_INTERVAL_MS);
+      });
+  }
+
+  /** 桥上报“上游疑似不可用”（连续失败达到阈值）：探测确认后自动直连。 */
+  private static onUpstreamLooksDead(reason: string): void {
+    const cfg = NetworkProxyConfig.requestedCfg;
+    if (!cfg || !cfg.enabled || !cfg.fallbackDirect) {
+      return;
+    }
+    if (NetworkProxyConfig.state !== 'ready') {
+      return;
+    }
+    logger.warn(`bridge upstream looks unavailable, verifying: ${reason}`);
+    NetworkProxyConfig.probeUpstream(cfg, NetworkProxyConfig.HEALTH_PROBE_TIMEOUT_MS)
+      .then((alive: boolean) => {
+        if (alive) {
+          // 探测走 netstack 直连用户代理，不经桥；显式复位桥的失败计数，
+          // 让下一轮故障仍能触发通知。
+          socks5Bridge.noteUpstreamSuccess();
+          logger.info('bridge upstream probe succeeded, keeping proxy');
+          return;
+        }
+        if (NetworkProxyConfig.state !== 'ready') {
+          return;
+        }
+        const cur = NetworkProxyConfig.requestedCfg;
+        if (!cur || !cur.enabled || !cur.fallbackDirect) {
+          return;
+        }
+        NetworkProxyConfig.fallBackToDirect(`proxy upstream unavailable: ${reason}`);
+      });
+  }
+
+  /**
+   * 探测上游代理是否可用：按 cfg（不读全局回退状态）经用户代理请求
+   * generate_204。出站路径与 HttpDownloader 一致：socks5 走 netstack
+   * usingSocks5Proxy（代理解析 DNS），http（含认证）走 usingProxy。
+   */
+  private static probeUpstream(cfg: NetworkProxyConfig, timeoutMs: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const client = http.createHttp();
+      let settled = false;
+      let timerId = -1;
+      const finish = (ok: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timerId >= 0) {
+          clearTimeout(timerId);
+        }
+        try {
+          client.destroy();
+        } catch (_e) {
+        }
+        resolve(ok);
+      };
+      timerId = setTimeout(() => finish(false), timeoutMs);
+      try {
+        const options: http.HttpRequestOptions = {
+          method: http.RequestMethod.GET,
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
+          usingCache: false
+        };
+        const snap = cfg.toSnapshot();
+        if (snap.kind === 'socks5') {
+          const socks5: connection.Socks5Proxy = {
+            host: snap.host.trim(),
+            port: snap.port,
+            dnsStrategy: connection.Socks5DnsStrategy.PROXY_MODE,
+            exclusionList: HttpProxyOptions.defaultExclusions()
+          };
+          if (snap.username.length > 0) {
+            socks5.username = snap.username;
+            socks5.password = snap.password;
+          }
+          options.usingSocks5Proxy = socks5;
+        } else if (snap.kind === 'http') {
+          const proxy: connection.HttpProxy = {
+            host: snap.host.trim(),
+            port: snap.port,
+            exclusionList: HttpProxyOptions.defaultExclusions()
+          };
+          if (snap.username.length > 0) {
+            proxy.username = snap.username;
+            proxy.password = snap.password;
+          }
+          options.usingProxy = proxy;
+        } else {
+          finish(true);
+          return;
+        }
+        client.request('https://www.youtube.com/generate_204', options)
+          .then((resp: http.HttpResponse) => {
+            finish(resp.responseCode >= 200 && resp.responseCode < 400);
+          })
+          .catch((e: BusinessError) => {
+            logger.info(`proxy probe failed: ${e.message}`);
+            finish(false);
+          });
+      } catch (e) {
+        finish(false);
+      }
+    });
   }
 
   private static showToast(message: string): void {
@@ -508,6 +749,11 @@ export class NetworkProxyConfig {
       if (revision !== NetworkProxyConfig.revision) return;
       NetworkProxyConfig.lastAppliedCfg = cfg;
       NetworkProxyConfig.state = cfg.enabled ? 'ready' : 'disabled';
+      if (cfg.enabled && cfg.fallbackDirect) {
+        // 运行期健康监控：仅“代理不可用时自动直连”开启时启动（桥模式另有
+        // 上游连续失败的事件驱动通道，本监控兜底无桥路径与无流量时段）。
+        NetworkProxyConfig.startHealthMonitor(cfg);
+      }
       const status = NetworkProxyConfig.publishStatus();
       status.lastApplyOk = true;
       status.lastApplyError = '';

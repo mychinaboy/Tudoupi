@@ -14,7 +14,11 @@ export const UI_LANGUAGES: SettingChoice[] = [
   { value: 'ja-JP', label: '日本語' }, { value: 'ko-KR', label: '한국어' },
   { value: 'it-IT', label: 'Italiano' }, { value: 'nl-NL', label: 'Nederlands' },
   { value: 'es-ES', label: 'Español' }, { value: 'pt-PT', label: 'Português' },
-  { value: 'ru-RU', label: 'Русский' }, { value: 'pl-PL', label: 'Polski' }
+  { value: 'ru-RU', label: 'Русский' }, { value: 'pl-PL', label: 'Polski' },
+  { value: 'vi-VN', label: 'Tiếng Việt' }, { value: 'id-ID', label: 'Bahasa Indonesia' },
+  { value: 'ms-MY', label: 'Bahasa Melayu' }, { value: 'th-TH', label: 'ไทย' },
+  { value: 'lo-LA', label: 'ພາສາລາວ' }, { value: 'km-KH', label: 'ភាសាខ្មែរ' },
+  { value: 'my-MM', label: 'မြန်မာ' }
 ];
 
 let dictionary: Record<string, string> = {};

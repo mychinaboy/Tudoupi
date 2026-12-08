@@ -169,6 +169,7 @@ struct Index {
   @State tabBarHidden: boolean = false;
   @State appearanceMessage: string = '';
   @State colorMode: string = 'system';
+  @StorageLink('immersiveLight') immersiveLight: boolean = true;
   @State settingsMessage: string = '';
   @StorageLink('contentLanguage') contentLanguage: string = '';
   @StorageProp('uiLanguage') interfaceLanguage: string = 'system';
@@ -176,7 +177,7 @@ struct Index {
   @StorageLink('contentRegion') contentRegion: string = '';
   @StorageLink('playbackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('resumeEnabled') resumeEnabled: boolean = true;
-  @StorageLink('hwdecEnabled') hwdecEnabled: boolean = true;
+  @StorageLink('hwdecEnabled') hwdecEnabled: boolean = false;
   @State hwCapSummary: string = '';
   @StorageLink('loginPlayback') loginPlayback: boolean = true;
   @State shortsError: boolean = false;
@@ -319,15 +320,30 @@ struct Index {
     style: uiMaterial.ImmersiveStyle.THIN, materialColor: Color.Transparent, applyShadow: false,
     interactive: true, lightEffect: { color: Color.White }
   });
-  private floatingTab: FloatingTabBarStyle = {
-    barSideMargin: 16,
-    barBottomMargin: TAB_BOTTOM_MARGIN,
-    maskColor: Color.Transparent,
-    maskHeight: 0,
-    systemMaterial: this.tabMaterial
-  };
   private tabParticleKey: string = '';
   private tabParticleCache: TabParticleOptions[] = [];
+
+  // 沉浸光感总开关：设备支持且用户未在「外观」中关闭时才启用玻璃材质。
+  private glassOn(): boolean {
+    return this.glassSupported && this.immersiveLight;
+  }
+
+  // 悬浮页签样式随沉浸光感开关联动：开启用玻璃材质，关闭时去掉材质并回退系统默认蒙层底色。
+  private buildFloatingTab(): FloatingTabBarStyle {
+    if (this.glassOn()) {
+      return {
+        barSideMargin: 16,
+        barBottomMargin: TAB_BOTTOM_MARGIN,
+        maskColor: Color.Transparent,
+        maskHeight: 0,
+        systemMaterial: this.tabMaterial
+      };
+    }
+    return {
+      barSideMargin: 16,
+      barBottomMargin: TAB_BOTTOM_MARGIN
+    };
+  }
 
   aboutToAppear(): void {
     this.playSplashIntro();
@@ -415,8 +431,11 @@ struct Index {
         this.quality = quality;
       }
       this.resumeEnabled = resume !== false;
-      const hwdec = await this.appearance.get('hwdecEnabled', true);
-      this.hwdecEnabled = hwdec !== false;
+      // 默认关闭硬件解码（自动模式：全画质可见，VP9/AV1 走软解），用户可在设置中手动开启。
+      const hwdec = await this.appearance.get('hwdecEnabled', false);
+      this.hwdecEnabled = hwdec === true;
+      const immersiveLight = await this.appearance.get('immersiveLight', true);
+      this.immersiveLight = immersiveLight !== false;
       try {
         const hwCaps = probeVideoHwDecoders();
         AppStorage.setOrCreate('hwCapProbed', true);
@@ -587,6 +606,23 @@ struct Index {
     }
   }
 
+  private async chooseImmersiveLight(enabled: boolean): Promise<void> {
+    if (this.immersiveLight === enabled) {
+      return;
+    }
+    this.immersiveLight = enabled;
+    this.appearanceMessage = '';
+    try {
+      if (!this.appearance) {
+        throw new Error('Preferences unavailable');
+      }
+      await this.appearance.put('immersiveLight', enabled);
+      await this.appearance.flush();
+    } catch (_) {
+      this.appearanceMessage = tr('沉浸光感本次有效，暂时无法保存', this.uiLocale);
+    }
+  }
+
   private loadProxyConfig(): void {
     const cfg = NetworkProxyConfig.load();
     this.proxyEnabled = cfg.enabled;
@@ -695,6 +731,12 @@ struct Index {
           return;
         }
         if (response >= 200 && response < 400) {
+          if (NetworkProxyConfig.isDirectFallbackActive()) {
+            // 测试期间自动直连已触发：后续探测走的是直连，不能当代理延迟。
+            this.proxyLatencyError = tr('代理不可用，已自动切换为直连', this.uiLocale);
+            NetworkProxyConfig.recordTestResult(false, revision);
+            return;
+          }
           samples.push(Date.now() - startedAt);
         } else if (response === 407) {
           this.proxyLatencyError = tr('代理认证失败，请检查用户名和密码', this.uiLocale);
@@ -3419,6 +3461,23 @@ struct Index {
         Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
         this.mineSettingRow(tr('语言与地区', this.uiLocale), '', $r('app.media.settings_languages'),
           $r('app.color.settings_badge_language'), LOCALE_ROUTE)
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
+        Row({ space: 10 }) {
+          this.settingsBadge($r('app.media.settings_appearance'), $r('app.color.settings_badge_appearance'))
+          Column({ space: 2 }) {
+            Text(tr('沉浸光感', this.uiLocale)).fontSize(15).fontColor(INK).maxLines(1)
+            Text(this.glassSupported ? tr('调整沉浸光感的效果与性能', this.uiLocale)
+              : tr('当前设备不支持或系统已关闭沉浸光感，已自动使用兼容样式', this.uiLocale))
+              .fontSize(11).fontColor(MUTED).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.immersiveLight }).selectedColor(this.accent)
+            .enabled(this.glassSupported)
+            .accessibilityText(tr('沉浸光感', this.uiLocale))
+            .onChange((enabled: boolean) => {
+              this.chooseImmersiveLight(enabled);
+            })
+        }.width('100%').padding({ top: 7, bottom: 7, left: 12, right: 14 }).alignItems(VerticalAlign.Center)
       }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
         .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       Text(tr('播放', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
@@ -3508,9 +3567,9 @@ struct Index {
   homeRetryGlassButton() {
     Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
       .width('100%').height(40).fontColor(this.accent)
-      .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.page_raised'))
+      .backgroundColor(this.glassOn() ? Color.Transparent : $r('app.color.page_raised'))
       .border({ width: 1, color: $r('app.color.glass_outline') })
-      .systemMaterial(this.retryMaterial).onClick(() => this.refreshNativeHome())
+      .systemMaterial(this.glassOn() ? this.retryMaterial : undefined).onClick(() => this.refreshNativeHome())
   }
 
   @Builder
@@ -3652,7 +3711,7 @@ struct Index {
             TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person'), $r('sys.symbol.person_fill'),
               tr('我的', this.uiLocale), this.tabHeight, this.accent))
           }.width('100%').height(this.tabHeight + TAB_BOTTOM_MARGIN).barHeight(this.tabHeight)
-            .barOverlap(true).barFloatingStyle(this.floatingTab).scrollable(false)
+            .barOverlap(true).barFloatingStyle(this.buildFloatingTab()).scrollable(false)
             .onTabBarClick(index => this.homeTabTapped(index))
             .onChange(index => this.switchTab(index))
           Particle({ particles: this.tabParticles() })

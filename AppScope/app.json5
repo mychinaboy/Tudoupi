@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.cex.tudoupi",
     "vendor": "CEX LIMITED",
-    "versionCode": 39,
-    "versionName": "3.0.0",
+    "versionCode": 40,
+    "versionName": "3.0.1",
     "icon": "$media:tudoupi_icon",
     "label": "$string:app_name"
   }

@@ -709,6 +709,7 @@ export struct WatchPage {
   @State descriptionTranslation: string = '';
   @State descriptionShowOriginal: boolean = false;
   @StorageLink('autoTranslate') @Watch('onAutoTranslateChanged') autoTranslate: boolean = false;
+  @StorageLink('immersiveLight') immersiveLight: boolean = true;
   @State titleTranslationBusy: boolean = false;
   private titleTranslatedSource: string = '';
   private descriptionTranslatedSource: string = '';
@@ -724,6 +725,11 @@ export struct WatchPage {
   });
   // 设备不支持沉浸光感时，所有 systemMaterial 玻璃控件需回退到显式背景色，否则表面为全透明。
   private readonly glassSupported: boolean = isImmersiveMaterialSupported();
+
+  // 沉浸光感总开关：设备支持且用户未在「外观」中关闭时才启用玻璃材质。
+  private glassOn(): boolean {
+    return this.glassSupported && this.immersiveLight;
+  }
   private detailGlass: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.ULTRA_THIN, materialColor: Color.Transparent,
     colorInvert: true, applyShadow: false, interactive: true, lightEffect: { color: Color.White }
@@ -1009,6 +1015,12 @@ export struct WatchPage {
           'window.videoLinkPlayer?.setPlaying(false)');
       }, seconds => this.seekPlayback(seconds));
     }
+    if (!this.initialVideo.shorts && this.initialVideo.resumeFullscreen === true) {
+      // 自动连播交接：后继视频直接接管前一个视频留下的全屏窗口
+      // （窗口本就横屏+隐藏系统栏，此处等效重申，不产生横竖屏翻转）。
+      this.nativeFullscreen = true;
+      this.setFullscreen(true);
+    }
   }
 
   private standbyChanged(): void {
@@ -1136,6 +1148,10 @@ export struct WatchPage {
         this.syncShortsWindow();
       }
       this.setShortsOrientation(window.Orientation.UNSPECIFIED);
+    } else if (!this.initialVideo.shorts && !this.standby && this.fullscreen && !this.nextStarted) {
+      // 全屏的普通视频页被销毁且并非自动连播交接（nextStarted）：兜底恢复竖屏
+      // 窗口，否则横屏 + 隐藏系统栏的窗口状态会残留到后续页面，只能强杀应用。
+      this.restorePortraitWindow();
     }
     this.videoDownload?.cancel();
     if (this.initialVideo.shorts && this.nativeVisible && this.nativeControl?.isActive()) {
@@ -2752,7 +2768,7 @@ export struct WatchPage {
     try {
       const result = await this.detailsController.runJavaScript(toggleWatchAction(this.params.id, action));
       if (result === '"sign-in"' || result === 'sign-in') {
-        this.feedback = tr('登录后可以', this.uiLocale) + label + '。';
+        this.feedback = tr('登录后可以', this.uiLocale) + label + tr('。', this.uiLocale);
       } else if (result === '"sent"' || result === 'sent') {
         const previous = this.interactionState(action);
         // 批3：确认轮询 350ms×4 → 至多 10 次（~3.5s+eval 开销），
@@ -2781,10 +2797,10 @@ export struct WatchPage {
           this.feedback = tr('暂未确认', this.uiLocale) + label + tr('状态。', this.uiLocale);
         }
       } else {
-        this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+        this.feedback = tr('暂时无法处理', this.uiLocale) + label + tr('。', this.uiLocale);
       }
     } catch (_) {
-      this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+      this.feedback = tr('暂时无法处理', this.uiLocale) + label + tr('。', this.uiLocale);
     } finally {
       this.likeBusy = false;
     }
@@ -2829,15 +2845,15 @@ export struct WatchPage {
         return;
       }
       if (status === 400 || status === 401 || status === 403) {
-        this.feedback = tr('登录后可以', this.uiLocale) + label + '。';
+        this.feedback = tr('登录后可以', this.uiLocale) + label + tr('。', this.uiLocale);
       } else {
-        this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+        this.feedback = tr('暂时无法处理', this.uiLocale) + label + tr('。', this.uiLocale);
       }
       hilog.warn(0x0, TAG, 'Shorts native %{public}s fail status=%{public}d', command, status);
     } catch (error) {
       const err = error as BusinessError;
       hilog.warn(0x0, TAG, 'Shorts native like error: %{public}s', err.message ?? String(error));
-      this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+      this.feedback = tr('暂时无法处理', this.uiLocale) + label + tr('。', this.uiLocale);
     } finally {
       this.likeBusy = false;
     }
@@ -2891,7 +2907,7 @@ export struct WatchPage {
         const signal = await this.detailsController.runJavaScript(toggleWatchSubscribe(videoId, wantSub));
         lastSignal = signal.slice(0, 60);
         if (signal.includes('sign-in')) {
-          this.feedback = tr('登录后可以', this.uiLocale) + label + '。';
+          this.feedback = tr('登录后可以', this.uiLocale) + label + tr('。', this.uiLocale);
           return;
         }
         if (signal.includes('api-ok')) {
@@ -2916,7 +2932,7 @@ export struct WatchPage {
       hilog.info(0x0, TAG, 'Watch subscribe phase1 acted=%{public}s api=%{public}s signal=%{public}s',
         String(acted), String(apiOk), lastSignal);
       if (!acted) {
-        this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+        this.feedback = tr('暂时无法处理', this.uiLocale) + label + tr('。', this.uiLocale);
         return;
       }
       this.subscribed = wantSub;
@@ -2950,7 +2966,7 @@ export struct WatchPage {
       this.feedback = tr('暂未确认', this.uiLocale) + label + tr('状态。', this.uiLocale);
     } catch (_) {
       this.subscribed = wasSubscribed;
-      this.feedback = tr('暂时无法处理', this.uiLocale) + label + '。';
+      this.feedback = tr('暂时无法处理', this.uiLocale) + label + tr('。', this.uiLocale);
     } finally {
       this.likeBusy = false;
     }
@@ -2991,7 +3007,7 @@ export struct WatchPage {
       const data = new systemShare.SharedData({
         utd: uniformTypeDescriptor.UniformDataType.HYPERLINK,
         content: EMBED_ORIGIN + '/watch?v=' + id,
-        title: this.title || '视频'
+        title: this.title || tr('视频', this.uiLocale)
       });
       const controller = new systemShare.ShareController(data);
       await controller.show(this.getUIContext().getHostContext() as common.UIAbilityContext, {
@@ -5135,7 +5151,10 @@ export struct WatchPage {
     }
     this.nextStarted = true;
     hilog.info(0x0, 'PlayerRelay', 'Autoplaying next recommendation');
-    this.onOpenRelated({ id: next.id, title: next.title, kids: false });
+    // 连播交接：全屏中播完时把全屏状态带给后继视频，避免新页以竖屏布局落在
+    // 仍为横屏+隐藏状态栏的窗口里（布局错乱、只能强杀）。
+    this.onOpenRelated({ id: next.id, title: next.title, kids: false,
+      resumeFullscreen: this.fullscreen && !this.initialVideo.shorts });
     return true;
   }
 
@@ -5647,7 +5666,7 @@ export struct WatchPage {
             this.backgroundHandoffRequested && !this.systemPip && !this.minimized)));
         if (!this.nativeControl?.isActive() && !keepingAudioTask) {
           this.backgroundPlayback?.update(this.isPlaying && (sample.state === 1 || sample.seconds > 0),
-            this.title || '视频');
+            this.title || tr('视频', this.uiLocale));
         }
         if (sample.state === 2 && !this.isPaused && !this.officialControls) {
           this.showVideoControls();
@@ -6450,6 +6469,21 @@ export struct WatchPage {
     }
   }
 
+  /** 全屏普通视频页销毁时的兜底：仅复位窗口（竖屏、显示系统栏），不触碰页面 UI 状态。 */
+  private restorePortraitWindow(): void {
+    const context = this.getUIContext().getHostContext();
+    if (!context) {
+      return;
+    }
+    window.getLastWindow(context).then(async mainWindow => {
+      await mainWindow.setWindowLayoutFullScreen(false);
+      await mainWindow.setPreferredOrientation(window.Orientation.UNSPECIFIED);
+      await mainWindow.setWindowSystemBarEnable(['status', 'navigation']);
+    }).catch(() => {
+      // 窗口恢复失败：保持现状，后续进入/退出全屏时 setFullscreen 会重新同步窗口。
+    });
+  }
+
   private async setFullscreen(entered: boolean): Promise<void> {
     this.fullscreen = entered;
     clearTimeout(this.controlsTimer);
@@ -6586,13 +6620,13 @@ export struct WatchPage {
     Row({ space: 8 }) {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([SURFACE])
-      }.width(36).height(36).backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.transportGlass)
+      }.width(36).height(36).backgroundColor(this.glassOn() ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.glassOn() ? this.transportGlass : undefined)
         .accessibilityText(this.fullscreen ? tr('退出全屏', this.uiLocale) : tr('返回', this.uiLocale)).onClick(() => this.handleBack())
       Blank()
       if (this.officialControls && !this.usingDirectPlayer) {
         Button(tr('返回应用控件', this.uiLocale), { type: ButtonType.Capsule })
           .height(34).fontSize(12).fontColor(SURFACE)
-          .backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.transportGlass)
+          .backgroundColor(this.glassOn() ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.glassOn() ? this.transportGlass : undefined)
           .onClick(() => this.switchPlayerControls(false))
       } else if (!this.usingDirectPlayer && this.videoControlsVisible) {
         this.playerButtonGroup()
@@ -6609,7 +6643,7 @@ export struct WatchPage {
         } else {
           SymbolGlyph($r('sys.symbol.play_fill')).fontSize(32).fontColor([SURFACE])
         }
-      }.width(68).height(68).backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.playGlass)
+      }.width(68).height(68).backgroundColor(this.glassOn() ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.glassOn() ? this.playGlass : undefined)
         .accessibilityText(this.isPlaying ? tr('暂停播放', this.uiLocale) : tr('继续播放', this.uiLocale)).onClick(() => this.togglePlayback())
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }
@@ -7075,7 +7109,7 @@ export struct WatchPage {
           })
       }, (rate: number) => rate.toString())
     }.width(155).padding(12).borderRadius(24)
-    .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.popup_material'))
+    .backgroundColor(this.glassOn() ? Color.Transparent : $r('app.color.popup_material'))
   }
 
   /** 自动准备字幕：有本应用语言的源字幕轨则用源轨，否则 tlang 自动翻译。 */
@@ -7862,7 +7896,7 @@ export struct WatchPage {
         }.width('100%')
       }
     }.width(252).padding(14).borderRadius(24)
-    .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.popup_material'))
+    .backgroundColor(this.glassOn() ? Color.Transparent : $r('app.color.popup_material'))
   }
 
   private activeQualityPreference(): string {
@@ -8024,7 +8058,7 @@ export struct WatchPage {
         Text(tr('等待片源提供可选清晰度', this.uiLocale)).fontSize(12).fontColor(SECONDARY)
       }
     }.width(236).padding(12).borderRadius(24)
-    .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.popup_material'))
+    .backgroundColor(this.glassOn() ? Color.Transparent : $r('app.color.popup_material'))
   }
 
   /** 画质菜单滚动区高度：随播放器区域自适应（锚点在顶部 header，向下弹出），防竖屏溢出屏幕。 */
@@ -8042,7 +8076,7 @@ export struct WatchPage {
       .onClick(() => { this.menu = 'quality'; })
       .bindPopup(this.menu === 'quality', {
         builder: this.qualityMenu, placement: Placement.Bottom, enableArrow: false,
-        systemMaterial: this.menuGlass,
+        systemMaterial: this.glassOn() ? this.menuGlass : undefined,
         onStateChange: event => { if (!event.isVisible && this.menu === 'quality') { this.menu = ''; } }
       })
     Button(this.rate.toString() + '×', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
@@ -8051,7 +8085,7 @@ export struct WatchPage {
       .onClick(() => { this.menu = 'speed'; })
       .bindPopup(this.menu === 'speed', {
         builder: this.speedMenu, placement: Placement.Bottom, enableArrow: false,
-        systemMaterial: this.menuGlass,
+        systemMaterial: this.glassOn() ? this.menuGlass : undefined,
         onStateChange: event => { if (!event.isVisible && this.menu === 'speed') { this.menu = ''; } }
       })
     Button('CC', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13).fontColor(SURFACE)
@@ -8059,7 +8093,7 @@ export struct WatchPage {
       .accessibilityText(tr('字幕', this.uiLocale)).onClick(() => { this.menu = 'cc'; })
       .bindPopup(this.menu === 'cc', {
         builder: this.captionsMenu, placement: Placement.Bottom, enableArrow: false,
-        systemMaterial: this.menuGlass,
+        systemMaterial: this.glassOn() ? this.menuGlass : undefined,
         onStateChange: event => { if (!event.isVisible && this.menu === 'cc') { this.menu = ''; } }
       })
     if (this.fullscreen) {
@@ -8091,7 +8125,7 @@ export struct WatchPage {
         this.nativeFullscreen = !this.fullscreen;
         this.setFullscreen(this.nativeFullscreen);
       })
-    }.height(42).borderRadius(21).backgroundColor(this.glassSupported ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.transportGlass)
+    }.height(42).borderRadius(21).backgroundColor(this.glassOn() ? Color.Transparent : PLAYER_LEGACY_SCRIM).systemMaterial(this.glassOn() ? this.transportGlass : undefined)
   }
 
   @Builder
@@ -8765,8 +8799,8 @@ export struct WatchPage {
       }.width(32).height(30).backgroundColor(Color.Transparent).accessibilityText(tr('回复这条评论', this.uiLocale))
         .onClick(() => this.beginReply(comment))
     }.height(32).padding({ left: 2, right: 2 }).borderRadius(16)
-      .backgroundColor(this.glassSupported ? Color.Transparent : $r('app.color.comment_material'))
-      .systemMaterial(this.commentGlass)
+      .backgroundColor(this.glassOn() ? Color.Transparent : $r('app.color.comment_material'))
+      .systemMaterial(this.glassOn() ? this.commentGlass : undefined)
   }
 
   @Builder

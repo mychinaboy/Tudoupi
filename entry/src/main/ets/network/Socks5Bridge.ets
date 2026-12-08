@@ -40,6 +40,10 @@ interface Socks5Config {
   password: string;
   /** 上游代理类型：socks5（手写 RFC1928/1929）或 http（CONNECT + Basic 认证）。 */
   upstreamKind: 'socks5' | 'http';
+  /** 上游隧道建立失败回调（连续失败计数用；blockRequests 的拒绝监听不注入）。 */
+  onUpstreamFailure?: (reason: string) => void;
+  /** 上游隧道建立成功回调：复位连续失败计数并重新武装通知。 */
+  onUpstreamSuccess?: () => void;
 }
 
 const CRLF: string = '\r\n';
@@ -80,7 +84,7 @@ const SOCKS_AUTH_NONE: number = 0x00;
 const SOCKS_AUTH_USERPASS: number = 0x02;
 const SOCKS_NO_ACCEPTABLE_METHOD: number = 0xff;
 /** Budget for the whole handshake after TCP connect (greeting + auth + CONNECT reply). */
-const SOCKS_HANDSHAKE_TIMEOUT_MS: number = 15000;
+const SOCKS_HANDSHAKE_TIMEOUT_MS: number = 8000;
 
 /** SOCKS5 握手/CONNECT 失败。authFailed=true 表示认证类失败——同样凭据重试无意义。 */
 export class SocksHandshakeError extends Error {
@@ -950,7 +954,13 @@ function handleConnection(conn: socket.TCPSocketConnection, cfg: Socks5Config): 
             }
             // 隧道侧缓冲的剩余字节由 switchToPipe 按序冲刷，无需单独处理。
             pipeConnections(conn, tunnel.sock, tunnel.reader);
+            if (cfg.onUpstreamSuccess) {
+              cfg.onUpstreamSuccess();
+            }
           } catch (e) {
+            if (cfg.onUpstreamFailure) {
+              cfg.onUpstreamFailure(describeErr(e));
+            }
             logger.warn(TAG, `CONNECT ${target} failed: ${describeErr(e)}`);
             await sendRaw(conn, encodeText('HTTP/1.1 502 Bad Gateway' + CRLF + 'Connection: close' + CRLF + CRLF));
             conn.close();
@@ -984,6 +994,9 @@ function handleConnection(conn: socket.TCPSocketConnection, cfg: Socks5Config): 
               await tunnel.sock.send({ data: body });
             }
             pipeConnections(conn, tunnel.sock, tunnel.reader);
+            if (cfg.onUpstreamSuccess) {
+              cfg.onUpstreamSuccess();
+            }
           } else {
             const addr: Socks5Target = parseAuthority(`${host}:${port}`) ?? { host, port, isDomain: true };
             const tunnel = await openSocksTunnel(cfg, addr);
@@ -993,8 +1006,14 @@ function handleConnection(conn: socket.TCPSocketConnection, cfg: Socks5Config): 
               await tunnel.sock.send({ data: body });
             }
             pipeConnections(conn, tunnel.sock, tunnel.reader);
+            if (cfg.onUpstreamSuccess) {
+              cfg.onUpstreamSuccess();
+            }
           }
         } catch (e) {
+          if (cfg.onUpstreamFailure) {
+            cfg.onUpstreamFailure(describeErr(e));
+          }
           logger.warn(TAG, `forward ${target} failed: ${describeErr(e)}`);
           await sendRaw(conn, encodeText('HTTP/1.1 502 Bad Gateway' + CRLF + 'Connection: close' + CRLF + CRLF));
           conn.close();
@@ -1063,6 +1082,12 @@ export type Socks5BridgeFailureListener = (reason: string) => void;
  */
 export type Socks5BridgePortChangeListener = (port: number) => void;
 
+/**
+ * 上游疑似不可用通知（单槽）。桥在工作（非 blockRequests 拒绝模式）且上游
+ * 连续失败达到阈值时触发一次；任何一次上游成功即复位计数并重新武装。
+ */
+export type Socks5BridgeUpstreamFailureListener = (reason: string) => void;
+
 export class Socks5Bridge {
   private rejecting: boolean = false;
 
@@ -1087,7 +1112,12 @@ export class Socks5Bridge {
   private fuseBlown: boolean = false;
   private failureListener?: Socks5BridgeFailureListener;
   private portChangeListener?: Socks5BridgePortChangeListener;
+  private upstreamFailureListener?: Socks5BridgeUpstreamFailureListener;
+  private upstreamFailures: number = 0;
+  private upstreamDeadNotified: boolean = false;
   private static readonly MAX_SELF_HEAL_RESTARTS: number = 3;
+  /** 连续上游失败达到该阈值即触发一次“上游疑似不可用”通知。 */
+  private static readonly UPSTREAM_FAIL_THRESHOLD: number = 2;
 
   async start(host: string, port: number, username: string, password: string,
     upstreamKind: 'socks5' | 'http' = 'socks5'): Promise<boolean> {
@@ -1103,6 +1133,9 @@ export class Socks5Bridge {
       && this.config.username === (username || '')
       && this.config.password === (password || '')
       && this.config.upstreamKind === upstreamKind) {
+      // 同配置重复应用：视为新一轮健康评估，复位上游失败计数。
+      this.upstreamFailures = 0;
+      this.upstreamDeadNotified = false;
       return true;
     }
     this.stop();
@@ -1112,7 +1145,9 @@ export class Socks5Bridge {
       port: p,
       username: username || '',
       password: password || '',
-      upstreamKind
+      upstreamKind,
+      onUpstreamFailure: (reason: string): void => this.noteUpstreamFailure(reason),
+      onUpstreamSuccess: (): void => this.noteUpstreamSuccess()
     };
     this.selfHealAttempts = 0;
     const gen = this.generation;
@@ -1263,6 +1298,8 @@ export class Socks5Bridge {
     this.localPort = 0;
     this.running = false;
     this.fuseBlown = true;
+    this.upstreamFailures = 0;
+    this.upstreamDeadNotified = false;
     // lastKnownGoodPort 故意保留 —— 见 getPort() 的 fail-fast 语义。
     logger.error(TAG + ` fuse blown, bridge stays down at dead port=${this.lastKnownGoodPort}: ${reason}`);
     const listener = this.failureListener;
@@ -1293,6 +1330,8 @@ export class Socks5Bridge {
     this.lastKnownGoodPort = 0;
     this.running = false;
     this.fuseBlown = false;
+    this.upstreamFailures = 0;
+    this.upstreamDeadNotified = false;
   }
 
   isRunning(): boolean {
@@ -1312,6 +1351,38 @@ export class Socks5Bridge {
   /** 注册/清除端口变化通知（单槽；自愈重监听到新端口时触发）。 */
   setPortChangeListener(listener?: Socks5BridgePortChangeListener): void {
     this.portChangeListener = listener;
+  }
+
+  /** 注册/清除“上游疑似不可用”通知（单槽）。 */
+  setUpstreamFailureListener(listener?: Socks5BridgeUpstreamFailureListener): void {
+    this.upstreamFailureListener = listener;
+  }
+
+  /**
+   * 上游失败计数：连续失败达到阈值时通知一次（本轮故障只通知一次）。
+   * blockRequests 的拒绝监听 cfg 没有回调，天然不参与计数。
+   */
+  noteUpstreamFailure(reason: string): void {
+    this.upstreamFailures++;
+    if (this.upstreamFailures < Socks5Bridge.UPSTREAM_FAIL_THRESHOLD || this.upstreamDeadNotified) {
+      return;
+    }
+    this.upstreamDeadNotified = true;
+    logger.error(TAG + ` upstream unavailable after ${this.upstreamFailures} consecutive failures: ${reason}`);
+    const listener = this.upstreamFailureListener;
+    if (listener) {
+      try {
+        listener(reason);
+      } catch (_e) {
+        logger.error(TAG + ' upstream failure listener threw');
+      }
+    }
+  }
+
+  /** 上游成功：复位连续失败计数并重新武装“疑似不可用”通知。 */
+  noteUpstreamSuccess(): void {
+    this.upstreamFailures = 0;
+    this.upstreamDeadNotified = false;
   }
 
   /**

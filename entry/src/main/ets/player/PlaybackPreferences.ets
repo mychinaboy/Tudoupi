@@ -37,7 +37,11 @@ export const CONTENT_LANGUAGES: SettingChoice[] = [
   { value: 'fr', label: 'Français' }, { value: 'de', label: 'Deutsch' },
   { value: 'it', label: 'Italiano' }, { value: 'nl', label: 'Nederlands' },
   { value: 'es', label: 'Español' }, { value: 'pt', label: 'Português' },
-  { value: 'ru', label: 'Русский' }, { value: 'pl', label: 'Polski' }
+  { value: 'ru', label: 'Русский' }, { value: 'pl', label: 'Polski' },
+  { value: 'vi', label: 'Tiếng Việt' }, { value: 'id', label: 'Bahasa Indonesia' },
+  { value: 'ms', label: 'Bahasa Melayu' }, { value: 'th', label: 'ไทย' },
+  { value: 'lo', label: 'ພາສາລາວ' }, { value: 'km', label: 'ភាសាខ្មែរ' },
+  { value: 'my', label: 'မြန်မာ' }
 ];
 export const CONTENT_REGIONS: SettingChoice[] = [
   { value: '', label: '默认' },

@@ -8,6 +8,7 @@
  */
 
 import { http } from '@kit.NetworkKit';
+import { tr } from '../i18n/UiLanguage';
 import { hilog } from '../utils/AppHilog';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ProxyHttp } from '../network/ProxyHttp';
@@ -723,10 +724,10 @@ export function subtitleTrackLabel(track: SubtitleTrack): string {
     label = track.languageCode;
   }
   if (track.kind === 'asr') {
-    label += '（自动生成）';
+    label += tr('（自动生成）');
   }
   if (track.autoTranslated) {
-    label += '（自动翻译）';
+    label += tr('（自动翻译）');
   }
   return label;
 }

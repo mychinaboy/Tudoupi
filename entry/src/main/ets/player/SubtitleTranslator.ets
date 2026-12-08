@@ -132,6 +132,27 @@ function toLlmTargetName(tlang: string): string {
   if (lower.startsWith('ko')) {
     return '한국어';
   }
+  if (lower.startsWith('vi')) {
+    return 'Tiếng Việt';
+  }
+  if (lower.startsWith('id')) {
+    return 'Bahasa Indonesia';
+  }
+  if (lower.startsWith('ms')) {
+    return 'Bahasa Melayu';
+  }
+  if (lower.startsWith('th')) {
+    return 'ภาษาไทย';
+  }
+  if (lower.startsWith('lo')) {
+    return 'Lao (ພາສາລາວ)';
+  }
+  if (lower.startsWith('km')) {
+    return 'Khmer (ភាសាខ្មែរ)';
+  }
+  if (lower.startsWith('my')) {
+    return 'Burmese (မြန်မာ)';
+  }
   return toGtxTarget(tlang);
 }
 

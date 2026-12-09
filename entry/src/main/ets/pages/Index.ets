@@ -328,7 +328,8 @@ struct Index {
     return this.glassSupported && this.immersiveLight;
   }
 
-  // 悬浮页签样式随沉浸光感开关联动：开启用玻璃材质，关闭时去掉材质并回退系统默认蒙层底色。
+  // 悬浮胶囊页签：玻璃材质随沉浸光感开关联动；自带蒙层始终禁用，
+  // 底部渐变由全宽渐变层（build 内）提供，铺满屏幕底部而非围绕胶囊。
   private buildFloatingTab(): FloatingTabBarStyle {
     if (this.glassOn()) {
       return {
@@ -341,7 +342,9 @@ struct Index {
     }
     return {
       barSideMargin: 16,
-      barBottomMargin: TAB_BOTTOM_MARGIN
+      barBottomMargin: TAB_BOTTOM_MARGIN,
+      maskColor: Color.Transparent,
+      maskHeight: 0
     };
   }
 
@@ -931,8 +934,9 @@ struct Index {
     }
   }
 
+  // 底栏区域恒定预留：内容始终铺到底栏后方，底栏隐藏/出现动画不再引起内容跳动或下方留白。
   private tabBarSpace(): number {
-    return this.tabBarHidden ? 0 : this.tabHeight + TAB_BOTTOM_MARGIN;
+    return this.tabHeight + TAB_BOTTOM_MARGIN;
   }
 
   private setTabBarHidden(hidden: boolean): void {
